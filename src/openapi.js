@@ -1,0 +1,239 @@
+// OpenAPI 3.0 description of what Express actually serves. /docs renders it with Swagger UI.
+// Keep it in step with routes.js: every implemented route is documented here.
+const json = schema => ({ 'application/json': { schema } })
+const ref = name => ({ $ref: `#/components/schemas/${name}` })
+const problem = description => ({ description, content: json(ref('Error')) })
+
+const ERRORS = {
+  400: problem('Malformed request: invalid JSON or a missing required header'),
+  401: problem('Bearer token missing, invalid or expired'),
+  403: problem('Authenticated, but this account may not do this'),
+  404: problem('No such resource'),
+  409: problem('Conflicts with the current state'),
+  422: problem('Input failed validation (see error.details)'),
+}
+const errors = (...codes) => Object.fromEntries(codes.map(code => [code, ERRORS[code]]))
+
+const uuid = { type: 'string', format: 'uuid' }
+const time = { type: 'string', format: 'date-time' }
+const STATUSES = ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED']
+
+const schemas = {
+  Error: {
+    type: 'object',
+    required: ['error'],
+    properties: {
+      error: {
+        type: 'object',
+        required: ['code', 'message'],
+        properties: {
+          code: { type: 'string', example: 'validation_error' },
+          message: { type: 'string', example: 'Invalid input' },
+          details: {
+            type: 'array',
+            description: 'Present for validation errors: one entry per invalid field',
+            items: { type: 'object', properties: { path: { type: 'string' }, message: { type: 'string' } } },
+          },
+        },
+      },
+    },
+  },
+  Point: {
+    type: 'object',
+    required: ['lat', 'lng'],
+    properties: {
+      lat: { type: 'number', minimum: -85.05112878, maximum: 85.05112878, example: 30.777 },
+      lng: { type: 'number', minimum: -180, maximum: 180, example: 76.79 },
+    },
+  },
+  OrderItem: {
+    type: 'object',
+    description: 'Needs a name or an id.',
+    properties: {
+      id: { type: 'string' },
+      name: { type: 'string', example: 'Paneer roll' },
+      quantity: { type: 'integer', minimum: 1, maximum: 100, default: 1, example: 2 },
+      price: { type: 'number', description: 'Unit price in rupees, at most 2 decimals', example: 125 },
+    },
+  },
+  PlaceOrder: {
+    type: 'object',
+    required: ['restaurant_id'],
+    description: 'Send a total, a fully priced items list, or both (then they must agree). ' +
+      'Without delivery_location the customer\'s registered location is used.',
+    properties: {
+      restaurant_id: uuid,
+      total: { type: 'number', description: 'Rupees, at most 2 decimals', example: 250 },
+      items: { type: 'array', minItems: 1, maxItems: 50, items: ref('OrderItem') },
+      delivery_location: ref('Point'),
+    },
+  },
+  Order: {
+    type: 'object',
+    required: ['id', 'status', 'total'],
+    properties: {
+      id: uuid,
+      status: { type: 'string', enum: STATUSES },
+      total: { type: 'number', description: 'Rupees', example: 250 },
+      currency: { type: 'string', example: 'INR' },
+      paid: { type: 'boolean' },
+      rider_id: { ...uuid, nullable: true, description: 'Set once a rider accepts' },
+      customer_id: uuid,
+      restaurant_id: uuid,
+      items: { type: 'array', items: ref('OrderItem') },
+      pickup: ref('Point'),
+      delivery_location: ref('Point'),
+      created_at: time,
+      updated_at: { ...time, description: 'When the current status began' },
+      paid_at: { ...time, nullable: true },
+      promised_at: time,
+    },
+  },
+  ActorFixture: {
+    type: 'object',
+    properties: {
+      riders: { type: 'integer', minimum: 0, maximum: 500, default: 0 },
+      restaurants: { type: 'integer', minimum: 0, maximum: 500, default: 0 },
+      customers: { type: 'integer', minimum: 0, maximum: 500, default: 0 },
+      near: ref('Point'),
+      rider_capacity: { type: 'integer', minimum: 1, maximum: 10, default: 2 },
+    },
+  },
+  ActorFixtureResult: {
+    type: 'object',
+    properties: {
+      riders: {
+        type: 'array',
+        items: { type: 'object', properties: { id: uuid, token: { type: 'string' }, capacity: { type: 'integer' } } },
+      },
+      restaurants: {
+        type: 'array',
+        items: { type: 'object', properties: { id: uuid, token: { type: 'string' } } },
+      },
+      customers: {
+        type: 'array',
+        items: { type: 'object', properties: { id: uuid, token: { type: 'string' } } },
+      },
+    },
+  },
+}
+
+const parameters = {
+  OrderId: { in: 'path', name: 'id', required: true, schema: uuid },
+  IdempotencyKey: {
+    in: 'header',
+    name: 'Idempotency-Key',
+    required: true,
+    description: 'Client-generated, 1-200 characters. Reuse it to retry the SAME purchase; ' +
+      'use a new one for a new purchase.',
+    schema: { type: 'string', minLength: 1, maxLength: 200 },
+    example: 'checkout-42',
+  },
+}
+
+export function buildSpec() {
+  return {
+    openapi: '3.0.3',
+    info: {
+      title: 'Tomato Live',
+      version: '0.2.0',
+      description: 'Order dispatch and live tracking backend.\n\n' +
+        '**Try it:** call `POST /api/eval/actors`, copy a token from the response, press ' +
+        '**Authorize** and paste it. Every error has the shape ' +
+        '`{"error":{"code","message"}}`.',
+    },
+    tags: [
+      { name: 'System', description: 'Liveness, readiness and documentation' },
+      { name: 'Evaluation', description: 'Test fixture, only when ENABLE_EVAL=true' },
+      { name: 'Orders', description: 'Placement, lifecycle and reads' },
+    ],
+    security: [{ bearerAuth: [] }],
+    components: {
+      securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } },
+      schemas,
+      parameters,
+    },
+    paths: {
+      '/health': {
+        get: {
+          tags: ['System'],
+          summary: 'Liveness: the process is running',
+          security: [],
+          responses: { 200: { description: 'Alive', content: json({ type: 'object', properties: { status: { type: 'string', example: 'ok' } } }) } },
+        },
+      },
+      '/ready': {
+        get: {
+          tags: ['System'],
+          summary: 'Readiness: PostgreSQL and Redis respond',
+          security: [],
+          responses: {
+            200: { description: 'All dependencies respond' },
+            503: { description: 'At least one dependency is down; see checks' },
+          },
+        },
+      },
+      '/api/eval/actors': {
+        post: {
+          tags: ['Evaluation'],
+          summary: 'Create synthetic riders, restaurants and customers with tokens',
+          description: 'Public on purpose for automated evaluation; the route only exists when ' +
+            'ENABLE_EVAL=true. It never creates admins. Riders become dispatchable after their ' +
+            'first location ping.',
+          security: [],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: ref('ActorFixture'),
+                example: { riders: 2, restaurants: 1, customers: 2, near: { lat: 30.765, lng: 76.782 }, rider_capacity: 2 },
+              },
+            },
+          },
+          responses: { 200: { description: 'Created actors and their bearer tokens', content: json(ref('ActorFixtureResult')) }, ...errors(400, 422) },
+        },
+      },
+      '/api/orders': {
+        post: {
+          tags: ['Orders'],
+          summary: 'Place an order (customer)',
+          description: 'Idempotent per (customer, Idempotency-Key). The same key with the same ' +
+            'request returns the original order with 200; with a different request, 409.',
+          parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: ref('PlaceOrder'),
+                example: {
+                  restaurant_id: '00000000-0000-4000-8000-000000000000',
+                  total: 250,
+                  items: [{ name: 'Paneer roll', quantity: 2, price: 125 }],
+                  delivery_location: { lat: 30.777, lng: 76.79 },
+                },
+              },
+            },
+          },
+          responses: {
+            201: { description: 'Order created', content: json(ref('Order')) },
+            200: {
+              description: 'Retry of an earlier request with the same key: the original order',
+              headers: { 'Idempotent-Replayed': { schema: { type: 'string', example: 'true' } } },
+              content: json(ref('Order')),
+            },
+            ...errors(400, 401, 403, 409, 422),
+          },
+        },
+      },
+      '/api/orders/{id}': {
+        get: {
+          tags: ['Orders'],
+          summary: 'Read an order',
+          description: 'Allowed for the owning customer, the owning restaurant, the assigned rider and admins.',
+          parameters: [{ $ref: '#/components/parameters/OrderId' }],
+          responses: { 200: { description: 'The order', content: json(ref('Order')) }, ...errors(401, 403, 404) },
+        },
+      },
+    },
+  }
+}

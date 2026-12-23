@@ -1,0 +1,54 @@
+// createApp builds the Express app from injected dependencies. It never connects to
+// anything itself, so server.js, the tests and (later) the worker can share the modules.
+// Middleware ORDER matters: read it top to bottom.
+import express from 'express'
+import swaggerUi from 'swagger-ui-express'
+import { randomUUID } from 'node:crypto'
+import { buildSpec } from './openapi.js'
+import { apiRouter } from './routes.js'
+import { createActors } from './actors.js'
+import { health, readiness } from './health.js'
+import { parse, errorHandler, routeNotFound } from './errors.js'
+import * as S from './schemas.js'
+
+export function createApp(deps) {
+  const { config } = deps
+  const spec = buildSpec()
+  const app = express()
+  app.disable('x-powered-by')
+  if (config.trustProxy) app.set('trust proxy', config.trustProxy) // real client IP behind a proxy
+
+  // 1. Correlation ID on every response (and in error logs).
+  app.use((req, res, next) => {
+    req.id = randomUUID()
+    res.set('X-Request-Id', req.id)
+    next()
+  })
+
+  // 2. Public routes that need no body.
+  app.get('/health', health)
+  app.get('/ready', readiness(deps))
+  app.get('/openapi.json', (req, res) => res.json(spec))
+  app.use('/docs', swaggerUi.serve, swaggerUi.setup(spec, { swaggerOptions: { persistAuthorization: true } }))
+
+  // 3. (Day 2) The payment webhook registers HERE, before express.json(), to keep raw bytes.
+
+  // 4. Every other body is JSON, parsed whatever Content-Type claims, so a client that
+  //    forgets the header still works. Non-JSON bytes become 400 bad_json.
+  app.use(express.json({ limit: '64kb', type: () => true }))
+
+  // 5. Evaluation fixture: the route does not exist unless ENABLE_EVAL === 'true'.
+  if (config.evalEnabled) {
+    app.post('/api/eval/actors', async (req, res) => {
+      res.json(await createActors(deps, parse(S.fixture, req.body)))
+    })
+  }
+
+  // 6. Protected API. Authentication is attached per route inside the router.
+  app.use('/api', apiRouter(deps))
+
+  // 7. JSON 404 and the single error formatter, always last.
+  app.use(routeNotFound)
+  app.use(errorHandler)
+  return app
+}

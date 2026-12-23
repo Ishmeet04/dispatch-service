@@ -1,0 +1,43 @@
+// HTTP layer for /api: authenticate -> validate -> call a service -> shape the response.
+// Business rules live in the service modules (orders.js, ...) so the BullMQ worker and the
+// tests reuse them without HTTP. Express 5 forwards a thrown error to errorHandler.
+import express from 'express'
+import { authenticate, requireRole } from './auth.js'
+import { HttpError, parse } from './errors.js'
+import * as S from './schemas.js'
+import { placeOrder, loadOrder, orderView } from './orders.js'
+
+// A malformed ID cannot name an existing resource: answer 404 instead of a database error.
+function idParam(value, what) {
+  const result = S.uuid.safeParse(value)
+  if (!result.success) throw new HttpError(404, 'not_found', `${what} not found`)
+  return result.data
+}
+
+export function apiRouter(deps) {
+  const router = express.Router()
+  const auth = authenticate(deps.config.jwtSecret)
+
+  // Place an order. The key makes a retried request return the original order.
+  router.post('/orders', auth, requireRole('customer'), async (req, res) => {
+    const rawKey = req.get('idempotency-key')
+    if (!rawKey?.trim()) {
+      throw new HttpError(400, 'idempotency_key_required',
+        'Send an Idempotency-Key header (1-200 characters) with every new order')
+    }
+    const key = parse(S.idempotencyKey, rawKey, 'Idempotency-Key must be 1-200 characters')
+    const order = parse(S.placeOrder, req.body)
+    const { id, created } = await placeOrder(deps, req.actor, order, key)
+    const view = orderView(await loadOrder(deps.pool, req.actor, id))
+    if (created) res.status(201).location(`/api/orders/${id}`)
+    else res.status(200).set('Idempotent-Replayed', 'true')
+    res.json(view)
+  })
+
+  router.get('/orders/:id', auth, async (req, res) => {
+    const row = await loadOrder(deps.pool, req.actor, idParam(req.params.id, 'Order'))
+    res.json(orderView(row))
+  })
+
+  return router
+}

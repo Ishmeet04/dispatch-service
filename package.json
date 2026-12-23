@@ -13,7 +13,11 @@
     "doctor": "node --env-file-if-exists=.env scripts/doctor.mjs",
     "test": "node --env-file-if-exists=.env --test tests/*.test.js",
     "simulate": "node --env-file-if-exists=.env scripts/simulate.mjs",
-    "deadlines": "node --env-file-if-exists=.env scripts/check.mjs 5 --deadlines"
+    "deadlines": "node --env-file-if-exists=.env scripts/check.mjs 5 --deadlines",
+    "dev": "node --env-file-if-exists=.env --watch src/server.js",
+    "migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
+    "admin-token": "node --env-file-if-exists=.env scripts/admin-token.mjs",
+    "services": "bash scripts/services.sh"
   },
   "dependencies": {
     "bullmq": "^5.81.6",
