@@ -62,8 +62,8 @@ export function errorHandler(err, req, res, next) {
     status = 503
     code = 'service_unavailable'
     message = 'A backing service is unavailable. Retry shortly.'
-    res.set('Retry-After', '1')
   }
+  if (status === 503) res.set('Retry-After', '1') // every 503 here is temporary
   if (status >= 500) {
     log.error('request failed', { requestId: req.id, method: req.method, path: req.path, ...errorFields(err) })
   }

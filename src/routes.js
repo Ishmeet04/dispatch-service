@@ -2,10 +2,11 @@
 // Business rules live in the service modules (orders.js, ...) so the BullMQ worker and the
 // tests reuse them without HTTP. Express 5 forwards a thrown error to errorHandler.
 import express from 'express'
-import { authenticate, requireRole } from './auth.js'
+import { authenticate, requireRole, requireSelfRider } from './auth.js'
 import { HttpError, parse } from './errors.js'
 import * as S from './schemas.js'
 import { placeOrder, loadOrder, orderView, transition } from './orders.js'
+import { recordPing } from './geo.js'
 
 // A malformed ID cannot name an existing resource: answer 404 instead of a database error.
 function idParam(value, what) {
@@ -45,6 +46,17 @@ export function apiRouter(deps) {
     const id = idParam(req.params.id, 'Order')
     const { status } = parse(S.statusChange, req.body)
     res.json(orderView(await transition(deps, req.actor, id, status)))
+  })
+
+  // GPS ping, about every 5 s per rider. Redis only: no PostgreSQL row per ping, so 100 riders
+  // (20 writes/s) or 1,000 riders (200 writes/s) never touch the order database.
+  router.post('/riders/:id/location', auth, requireSelfRider, async (req, res) => {
+    const point = parse(S.point, req.body)
+    const { at, onlineUntil } = await recordPing(deps, req.actor.id, point)
+    res.json({
+      rider_id: req.actor.id, lat: point.lat, lng: point.lng,
+      received_at: new Date(at).toISOString(), online_until: new Date(onlineUntil).toISOString(),
+    })
   })
 
   return router

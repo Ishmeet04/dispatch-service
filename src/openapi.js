@@ -121,6 +121,16 @@ const schemas = {
     required: ['status'],
     properties: { status: { type: 'string', enum: STATUSES, example: 'READY' } },
   },
+  LocationReceipt: {
+    type: 'object',
+    properties: {
+      rider_id: uuid,
+      lat: { type: 'number', example: 30.766 },
+      lng: { type: 'number', example: 76.782 },
+      received_at: { ...time, description: 'Server receipt time (the phone clock is not used)' },
+      online_until: { ...time, description: 'The rider counts as offline after this without another ping' },
+    },
+  },
   PaymentEvent: {
     type: 'object',
     required: ['id', 'type', 'data'],
@@ -154,6 +164,7 @@ const schemas = {
 
 const parameters = {
   OrderId: { in: 'path', name: 'id', required: true, schema: uuid },
+  RiderId: { in: 'path', name: 'id', required: true, description: 'Must be the rider in the token', schema: uuid },
   IdempotencyKey: {
     in: 'header',
     name: 'Idempotency-Key',
@@ -181,6 +192,7 @@ export function buildSpec() {
       { name: 'Evaluation', description: 'Test fixture, only when ENABLE_EVAL=true' },
       { name: 'Orders', description: 'Placement, lifecycle and reads' },
       { name: 'Payments', description: 'Signed webhook from the mock payment provider' },
+      { name: 'Riders', description: 'Location pings (and offers from Day 3)' },
     ],
     security: [{ bearerAuth: [] }],
     components: {
@@ -226,6 +238,26 @@ export function buildSpec() {
             },
           },
           responses: { 200: { description: 'Created actors and their bearer tokens', content: json(ref('ActorFixtureResult')) }, ...errors(400, 422) },
+        },
+      },
+      '/api/riders/{id}/location': {
+        post: {
+          tags: ['Riders'],
+          summary: 'Report the rider\'s location (every ~5 s)',
+          description: 'Only the rider in the token may report for this ID. Stored in Redis only: ' +
+            'a GEO index for nearest-rider search plus a presence key that expires 60 s after the ' +
+            'last ping, after which the rider is offline for dispatch. Latitude is limited to ' +
+            '±85.05112878, the range Redis GEO can index.',
+          parameters: [{ $ref: '#/components/parameters/RiderId' }],
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: ref('Point'), example: { lat: 30.766, lng: 76.782 } } },
+          },
+          responses: {
+            200: { description: 'Location stored', content: json(ref('LocationReceipt')) },
+            ...errors(401, 403, 422),
+            503: { description: 'Location store unavailable: retry (Retry-After: 1)', content: json(ref('Error')) },
+          },
         },
       },
       '/api/payments/webhook': {
