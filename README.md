@@ -7,33 +7,25 @@ an updating ETA.
 
 **Stack:** Node.js 24 · Express 5 · PostgreSQL 17 · Redis (GEO, Pub/Sub) · BullMQ 5 · Zod 4 · JWT
 
-> **Status: Day 1 of 5.** The foundation, authentication and idempotent order placement are done.
-> See [Feature status](#feature-status) and [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status: Day 2 of 5.** Authentication, idempotent orders, the signed payment webhook, the
+> order state machine and rider locations are done. Next: the dispatch worker that offers READY
+> orders to the nearest free rider. See [Feature status](#feature-status) and
+> [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Feature status
 
 | Requirement | Status | Code |
 | --- | --- | --- |
 | M1 Auth and roles, input validation, one error format | ✅ Day 1 | `src/auth.js`, `src/schemas.js`, `src/errors.js` |
-| M2 Order state machine, idempotent creation | 🟡 creation ✅ Day 1 · transitions Day 2 | `src/orders.js` |
-| M3 Rider locations in Redis GEO, offline after 60 s | ⏳ Day 2 | `src/geo.js` |
+| M2 Order state machine, idempotent creation | ✅ Day 1 (creation) · Day 2 (transitions, cancellation) | `src/orders.js` |
+| M3 Rider locations in Redis GEO, offline after 60 s | ✅ Day 2 (pings, presence, nearest-rider search) | `src/geo.js` |
 | M4 Dispatch: nearest rider, 30 s offers, capacity-safe | ⏳ Day 3 | `src/dispatch.js`, `src/relay.js`, `src/worker.js` |
 | M5 Live tracking over SSE with ETA | ⏳ Day 4 | `src/tracking.js` |
-| M6 Signed, idempotent payment webhook | ⏳ Day 2 | `src/payments.js` |
+| M6 Signed, idempotent payment webhook | ✅ Day 2 | `src/payments.js` |
 | M7 AI support from real order data | ⏳ Day 4 | `src/support.js` |
 | G1 Integration tests for dispatch races | ⏳ Day 3 | `tests/` |
 | G2 Simulator: 200 orders, 100 moving riders | ⏳ Day 5 | `scripts/simulate.mjs` |
 | Bonus: batching, surge radius, rate limiting | ⏳ Day 5 | |
-
-## Five-day plan
-
-| Day | Scope | Evidence |
-| --- | --- | --- |
-| 1 · 23 Dec | Config, PostgreSQL pool and transactions, migration, JWT roles, evaluation fixture, idempotent orders, OpenAPI | Checks 1–3, 16-way concurrent retry test |
-| 2 · 24 Dec | Payment webhook, state machine and cancellation, READY outbox row, GPS ingestion | Check 4, forged/replayed webhooks, offline rider |
-| 3 · 25 Dec | Outbox relay, BullMQ worker, slot reservation, 30 s expiry, acceptance, first deployment | Checks 5–6, deadline run, race tests |
-| 4 · 26 Dec | ETA, SSE tracking with replay, grounded support assistant | Checks 7–8, reconnect test |
-| 5 · 27 Dec | Load simulation, bonuses, final docs, live smoke test | Measured results, public links |
 
 ## Quick start
 
@@ -58,7 +50,7 @@ Create the schema, start the API and verify:
 npm run migrate                 # applies migrations/*.sql once each
 npm start                       # http://127.0.0.1:8000/docs
 npm test                        # unit + integration tests
-npm run check -- 3              # workbook HTTP checks 1..3 against the running API
+npm run check -- 4              # workbook HTTP checks 1..4 against the running API
 ```
 
 Stop the services with `docker compose stop` or `npm run services -- stop`. Data persists.
@@ -78,6 +70,27 @@ There are no passwords. Every request carries a bearer JWT (HS256, 24 h).
 - **Admin:** admins are never created over HTTP. Run the trusted local command
   `npm run admin-token -- 1h` to print a short-lived admin token.
 - **Swagger UI:** open `/docs`, press **Authorize** and paste a token.
+- **Mock payment provider:** `npm run pay -- <order-id> <amount>` sends a webhook signed with
+  `WEBHOOK_SECRET` and prints a `curl` that replays the same bytes (expect 409).
+
+### Walk one order through by hand
+
+With the API running and the IDs and tokens from the fixture in shell variables
+(`B=http://127.0.0.1:8000`):
+
+```sh
+curl -s -X POST $B/api/orders -H "Authorization: Bearer $CUSTOMER_TOKEN" -H "Idempotency-Key: $(uuidgen)" \
+  -d "{\"restaurant_id\":\"$SHOP\",\"total\":250}"                       # 201 PLACED: set ORDER to its id
+curl -s -X POST $B/api/orders/$ORDER/status -H "Authorization: Bearer $SHOP_TOKEN" \
+  -d '{"status":"ACCEPTED"}'                                         # 409 payment_required
+npm run pay -- $ORDER 250                                            # 200, paid, still PLACED
+curl -s -X POST $B/api/orders/$ORDER/status -H "Authorization: Bearer $SHOP_TOKEN" -d '{"status":"ACCEPTED"}'
+curl -s -X POST $B/api/orders/$ORDER/status -H "Authorization: Bearer $SHOP_TOKEN" -d '{"status":"READY"}'
+curl -s -X POST $B/api/riders/$RIDER/location -H "Authorization: Bearer $RIDER_TOKEN" \
+  -d '{"lat":30.766,"lng":76.782}'                                   # online for 60 s
+```
+
+Bodies are read as JSON even without a `Content-Type` header.
 
 ## API (implemented so far)
 
@@ -89,6 +102,23 @@ There are no passwords. Every request carries a bearer JWT (HS256, 24 h).
 | `POST /api/eval/actors` | public, only if `ENABLE_EVAL=true` | 200 actors with tokens | 422 |
 | `POST /api/orders` + `Idempotency-Key` | customer | 201 new order · 200 retry of the same request | 400 no key · 401 · 403 · 409 key reused for a different order · 422 |
 | `GET /api/orders/{id}` | owning customer or restaurant, assigned rider, admin | 200 | 401 · 403 · 404 |
+| `POST /api/orders/{id}/status` | depends on the move (table below) | 200 updated order | 401 · 403 · 404 · 409 illegal move or failed guard · 422 |
+| `POST /api/payments/webhook` + `X-Signature` | the payment provider (signature, no JWT) | 200 recorded | 400 · 401 forged or stale · 404 · 409 replay, already paid or wrong amount · 413 · 415 · 422 |
+| `POST /api/riders/{id}/location` | that rider | 200 stored, online for 60 s | 401 · 403 · 422 · 503 retry |
+
+**Order lifecycle** (`POST /api/orders/{id}/status`, body `{"status":"READY"}`)
+
+| From | To | Who | Guard or effect |
+| --- | --- | --- | --- |
+| PLACED | ACCEPTED | owning restaurant | a payment is recorded, else 409 `payment_required` |
+| ACCEPTED | READY | owning restaurant | writes the dispatch task in the same transaction |
+| READY | PICKED_UP | assigned rider | a rider accepted an offer, else 409 `rider_not_assigned` |
+| PICKED_UP | DELIVERED | assigned rider | finishes the offer, freeing the rider's slot |
+| PLACED or ACCEPTED | CANCELLED | customer or restaurant | removes pending work |
+| READY | CANCELLED | restaurant | removes the task and closes any live offer |
+
+Admins can make the same moves and pass the same guards. DELIVERED and CANCELLED are final.
+Any other move, including repeating the current status, is 409 `illegal_transition`.
 
 **Conventions**
 
@@ -101,6 +131,13 @@ There are no passwords. Every request carries a bearer JWT (HS256, 24 h).
   `delivery_location`, the customer's registered location is used.
 - `Idempotency-Key` is scoped to the customer. The same key with the same request returns the
   original order (header `Idempotent-Replayed: true`); the same key with a different request is a 409.
+- Webhook signature: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(WEBHOOK_SECRET, "<t>.<raw body>")>`.
+  The timestamp must be within 300 s of server time. Each event ID is processed once (a replay is
+  409 `duplicate_event`), and `amount` must equal the order total. A payment marks the order
+  `paid` but leaves it PLACED until the restaurant accepts. Signed events of other types are
+  acknowledged with 200 `{"handled":false}` and change nothing.
+- Rider location: `{"lat","lng"}` about every 5 s. A rider with no ping for 60 s is offline
+  for dispatch until the next ping.
 
 ## Tests
 
@@ -108,6 +145,16 @@ There are no passwords. Every request carries a bearer JWT (HS256, 24 h).
   tests start the real app on a random port against a **throwaway PostgreSQL schema** and a
   random Redis prefix, so they never touch development data.
 - `npm run check -- N` runs the workbook's cumulative HTTP checks against a running API.
+- Server logs are silent during tests; `LOG_LEVEL=info npm test` shows them.
+
+| File | Covers |
+| --- | --- |
+| `tests/orders.test.js` | fixture, idempotent placement (16 concurrent copies), validation, forged tokens, ownership |
+| `tests/payments.test.js` | signature edge cases, tampered/stale/forged deliveries, replay, 8 concurrent deliveries, wrong amount, rollback |
+| `tests/transitions.test.js` | the full rules table, check 4 path, cancellation windows, offer cleanup, 8 concurrent READY taps, rollback |
+| `tests/geo.test.js` | ping storage and TTL, ownership, validation, nearest-first search, offline expiry, atomic cleanup, Redis outage |
+| `tests/unit.test.js` | money, fingerprint, config, tokens, promise time |
+| `tests/guards.test.js`, `tests/eta.test.js` | the workbook kit's database lab and ETA example |
 
 ## Project layout
 
@@ -122,14 +169,17 @@ src/
   migrate.js    migration runner (advisory lock, schema_migrations)
   errors.js     HttpError, parse(), the single error formatter
   auth.js       JWT issue/verify, authenticate, role and self checks
-  schemas.js    Zod contracts: point, money, order, fixture, Idempotency-Key
+  schemas.js    Zod contracts: point, money, order, status, payment event, fixture
   actors.js     evaluation fixture
-  orders.js     idempotent placement and the authorized order view
+  orders.js     idempotent placement, transition() state machine, the authorized order view
+  payments.js   signed payment webhook: raw bytes, HMAC, replay protection
+  geo.js        rider locations in Redis: pings, presence, nearest-rider search, cleanup
+  notify.js     post-commit Pub/Sub wake-ups for tracking streams
   eta.js        distance and time assumptions
   health.js     liveness and readiness
   openapi.js    API documentation served at /docs
 migrations/     SQL migrations (001_init.sql is the full data model)
-scripts/        migrate, admin-token, services (no-Docker), doctor, check, simulate
+scripts/        migrate, admin-token, pay (mock provider), services (no Docker), doctor, check, simulate
 tests/          unit and integration tests (+ the workbook's database lab)
 examples/       reference SQL and JS from the workbook kit
 ```
@@ -142,3 +192,4 @@ by me, and verified by the tests and checks listed.
 | Date | Tool | What the AI did | Verification |
 | --- | --- | --- | --- |
 | 2026-12-23 | Claude Code (Claude Opus 5.5) | Set up local services without Docker; wrote the Day 1 modules (config, db, auth, schemas, fixture, orders, OpenAPI), the migration runner, the tests and these docs, following the Tomato Live workbook | `npm test` 24/24, workbook checks 1–3 pass |
+| 2026-12-24 | Claude Code (Claude Opus 5.5) | Wrote the Day 2 modules (payment webhook, `transition()` state machine, Redis GPS store), the mock-payment script, their tests and these docs, following workbook pages 12–15 | `npm test` 57/57, workbook check 4 passes, check 5 reaches the offers step (Day 3) |
