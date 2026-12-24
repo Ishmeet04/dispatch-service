@@ -116,6 +116,11 @@ const schemas = {
       },
     },
   },
+  StatusChange: {
+    type: 'object',
+    required: ['status'],
+    properties: { status: { type: 'string', enum: STATUSES, example: 'READY' } },
+  },
   PaymentEvent: {
     type: 'object',
     required: ['id', 'type', 'data'],
@@ -298,6 +303,32 @@ export function buildSpec() {
           description: 'Allowed for the owning customer, the owning restaurant, the assigned rider and admins.',
           parameters: [{ $ref: '#/components/parameters/OrderId' }],
           responses: { 200: { description: 'The order', content: json(ref('Order')) }, ...errors(401, 403, 404) },
+        },
+      },
+      '/api/orders/{id}/status': {
+        post: {
+          tags: ['Orders'],
+          summary: 'Move an order to its next status, or cancel it',
+          description: 'Only these moves exist:\n\n' +
+            '| From | To | Who | Guard or effect |\n| --- | --- | --- | --- |\n' +
+            '| PLACED | ACCEPTED | owning restaurant | a payment is recorded |\n' +
+            '| ACCEPTED | READY | owning restaurant | queues rider dispatch (outbox row) |\n' +
+            '| READY | PICKED_UP | assigned rider | a rider has accepted the offer |\n' +
+            '| PICKED_UP | DELIVERED | assigned rider | frees the rider\'s slot |\n' +
+            '| PLACED, ACCEPTED | CANCELLED | customer or restaurant | |\n' +
+            '| READY | CANCELLED | restaurant | closes any live offer |\n\n' +
+            'Admins may make the same moves with the same guards. DELIVERED and CANCELLED are ' +
+            'final. 409 codes: `illegal_transition` (not possible from the current status, ' +
+            'including a repeat), `payment_required`, `rider_not_assigned`.',
+          parameters: [{ $ref: '#/components/parameters/OrderId' }],
+          requestBody: {
+            required: true,
+            content: { 'application/json': { schema: ref('StatusChange'), example: { status: 'ACCEPTED' } } },
+          },
+          responses: {
+            200: { description: 'The order after the change', content: json(ref('Order')) },
+            ...errors(401, 403, 404, 409, 422),
+          },
         },
       },
     },

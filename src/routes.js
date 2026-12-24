@@ -5,7 +5,7 @@ import express from 'express'
 import { authenticate, requireRole } from './auth.js'
 import { HttpError, parse } from './errors.js'
 import * as S from './schemas.js'
-import { placeOrder, loadOrder, orderView } from './orders.js'
+import { placeOrder, loadOrder, orderView, transition } from './orders.js'
 
 // A malformed ID cannot name an existing resource: answer 404 instead of a database error.
 function idParam(value, what) {
@@ -37,6 +37,14 @@ export function apiRouter(deps) {
   router.get('/orders/:id', auth, async (req, res) => {
     const row = await loadOrder(deps.pool, req.actor, idParam(req.params.id, 'Order'))
     res.json(orderView(row))
+  })
+
+  // Move an order through its lifecycle, e.g. {"status":"READY"}. transition() holds every
+  // rule (who, from which status, with which guard); the handler only validates and responds.
+  router.post('/orders/:id/status', auth, async (req, res) => {
+    const id = idParam(req.params.id, 'Order')
+    const { status } = parse(S.statusChange, req.body)
+    res.json(orderView(await transition(deps, req.actor, id, status)))
   })
 
   return router

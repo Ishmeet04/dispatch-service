@@ -1,8 +1,9 @@
-// Orders: idempotent placement and the authorized read model.
+// Orders: idempotent placement, the lifecycle state machine and the authorized read model.
 import { createHash } from 'node:crypto'
 import { tx } from './db.js'
 import { HttpError, conflict, forbidden, notFound } from './errors.js'
 import { promiseSeconds } from './eta.js'
+import { notifyOrder } from './notify.js'
 
 // ---------------------------------------------------------------- placement
 
@@ -126,4 +127,107 @@ export function orderView(row) {
     paid_at: iso(row.paid_at),
     promised_at: iso(row.promised_at),
   }
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+// The forward path. Every other move is illegal, apart from the cancellation windows below.
+export const NEXT = Object.freeze({ PLACED: 'ACCEPTED', ACCEPTED: 'READY', READY: 'PICKED_UP', PICKED_UP: 'DELIVERED' })
+const TERMINAL = new Set(['DELIVERED', 'CANCELLED'])
+// Who may make each forward move. canAccess() already limits a restaurant to its own orders
+// and a rider to the order they accepted, so "rider" here means the assigned rider.
+const MOVERS = Object.freeze({
+  ACCEPTED: ['restaurant', 'admin'],
+  READY: ['restaurant', 'admin'],
+  PICKED_UP: ['rider', 'admin'],
+  DELIVERED: ['rider', 'admin'],
+})
+// Who may cancel, by current status. Once the food is READY the customer can no longer cancel;
+// once it is PICKED_UP nobody can. These windows are choices for this implementation (the mock
+// provider has no refund endpoint).
+const CANCELLERS = Object.freeze({
+  PLACED: ['customer', 'restaurant', 'admin'],
+  ACCEPTED: ['customer', 'restaurant', 'admin'],
+  READY: ['restaurant', 'admin'],
+})
+const WHO = { customer: 'the customer', restaurant: 'the restaurant', rider: 'the assigned rider', admin: 'an admin' }
+const anyOf = roles => roles.map(role => WHO[role]).join(' or ')
+
+// The whole rulebook as a pure function: null when `actor` may move `order` to `target`,
+// otherwise the error to throw. Checked in this order (after ownership, see transition()):
+//   1. is the move legal from the current status?   409 illegal_transition
+//   2. is it this role's move to make?               403 forbidden
+//   3. guards: payment recorded, rider assigned      409 payment_required / rider_not_assigned
+// `order` needs { status, paid, rider_id }, where rider_id is the rider holding the accepted offer.
+export function transitionError(actor, order, target) {
+  const { status } = order
+  if (TERMINAL.has(status)) return conflict('illegal_transition', `The order is already ${status}`)
+  if (target === 'CANCELLED') {
+    const roles = CANCELLERS[status]
+    if (!roles) return conflict('illegal_transition', `A ${status} order can no longer be cancelled`)
+    if (!roles.includes(actor.role)) return forbidden(`Only ${anyOf(roles)} can cancel a ${status} order`)
+    return null
+  }
+  if (NEXT[status] !== target) {
+    return conflict('illegal_transition', `Cannot move an order from ${status} to ${target} (next: ${NEXT[status]})`)
+  }
+  if (!MOVERS[target].includes(actor.role)) {
+    return forbidden(`Only ${anyOf(MOVERS[target])} can move an order to ${target}`)
+  }
+  if (target === 'ACCEPTED' && !order.paid) {
+    return conflict('payment_required', 'Successful payment required before the restaurant can accept')
+  }
+  if (target === 'PICKED_UP' && !order.rider_id) {
+    return conflict('rider_not_assigned', 'No rider has accepted this order yet')
+  }
+  return null
+}
+
+// Changes an order's status in ONE transaction, then notifies tracking. Returns the new row.
+// Locks follow the global order (workbook p. 8): order -> dispatch task -> rider -> offer.
+// Every writer that touches an order's offers (dispatch, acceptance, expiry) takes the order
+// lock first, so while we hold it the offers below cannot change.
+export async function transition(deps, actor, orderId, target) {
+  const row = await tx(deps.pool, async c => {
+    const { rows: [order] } = await c.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId])
+    if (!order) throw notFound('Order not found')
+    await c.query('SELECT 1 FROM dispatch_tasks WHERE order_id = $1 FOR UPDATE', [orderId])
+    const { rows: offers } = await c.query(
+      "SELECT id, rider_id, state FROM offers WHERE order_id = $1 AND state IN ('OPEN', 'ACCEPTED', 'FINISHED')",
+      [orderId])
+    const live = offers.find(f => f.state === 'OPEN' || f.state === 'ACCEPTED') // holds a rider slot
+    const winner = offers.find(f => f.state === 'ACCEPTED' || f.state === 'FINISHED') // the assigned rider
+
+    const current = { ...order, paid: order.paid_at !== null, rider_id: winner?.rider_id ?? null }
+    if (!canAccess(actor, current)) throw forbidden('This order belongs to another account')
+    const problem = transitionError(actor, current, target)
+    if (problem) throw problem
+
+    await c.query('UPDATE orders SET status = $2, status_at = clock_timestamp() WHERE id = $1', [orderId, target])
+    if (target === 'READY') {
+      // Transactional outbox: the "find a rider" request commits WITH the status, or not at
+      // all. The worker's relay picks it up (Day 3); rider search never runs inside HTTP.
+      await c.query("INSERT INTO dispatch_tasks (order_id, kind, due_at) VALUES ($1, 'match', clock_timestamp())", [orderId])
+    } else if (target !== 'ACCEPTED') {
+      // PICKED_UP, DELIVERED or CANCELLED: the order needs no more dispatch work. A queued job
+      // for the deleted task will find nothing and stop.
+      await c.query('DELETE FROM dispatch_tasks WHERE order_id = $1', [orderId])
+    }
+    if (live && (target === 'DELIVERED' || target === 'CANCELLED')) {
+      // Close the live offer to free the rider's slot: FINISHED keeps the delivery history,
+      // CANCELLED also ends an invitation the rider has not answered yet.
+      await c.query('SELECT 1 FROM riders WHERE id = $1 FOR UPDATE', [live.rider_id])
+      await c.query('SELECT 1 FROM offers WHERE id = $1 FOR UPDATE', [live.id])
+      await c.query('UPDATE offers SET state = $2 WHERE id = $1',
+        [live.id, target === 'DELIVERED' ? 'FINISHED' : 'CANCELLED'])
+    }
+    const rider = target === 'PICKED_UP' || target === 'DELIVERED' ? current.rider_id : null
+    await c.query("INSERT INTO events (order_id, kind, status, rider_id) VALUES ($1, 'status', $2, $3)",
+      [orderId, target, rider])
+    // Read back through the same view query, inside the transaction, so the response shows
+    // exactly what this transaction committed.
+    return (await c.query(ORDER_ROW, [orderId])).rows[0]
+  })
+  await notifyOrder(deps, orderId) // after COMMIT
+  return row
 }

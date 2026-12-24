@@ -69,6 +69,11 @@ export const placeOrder = z.object({
 
 export const idempotencyKey = z.string().trim().min(1).max(200)
 
+// POST /api/orders/:id/status. Any real status passes validation (PLACED included); whether
+// the move is LEGAL is decided by transition() against the current status, as a 409.
+export const ORDER_STATUSES = ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED']
+export const statusChange = z.object({ status: z.enum(ORDER_STATUSES) })
+
 // POST /api/payments/webhook, read only AFTER the signature is verified. An event ID is an
 // opaque provider string, compared exactly (not trimmed or lower-cased).
 const eventId = z.string().min(1).max(200).regex(/^\S+$/, 'must not contain whitespace')
