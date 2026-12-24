@@ -8,6 +8,7 @@ import { buildSpec } from './openapi.js'
 import { apiRouter } from './routes.js'
 import { createActors } from './actors.js'
 import { health, readiness } from './health.js'
+import { paymentWebhook } from './payments.js'
 import { parse, errorHandler, routeNotFound } from './errors.js'
 import * as S from './schemas.js'
 
@@ -31,7 +32,12 @@ export function createApp(deps) {
   app.get('/openapi.json', (req, res) => res.json(spec))
   app.use('/docs', swaggerUi.serve, swaggerUi.setup(spec, { swaggerOptions: { persistAuthorization: true } }))
 
-  // 3. (Day 2) The payment webhook registers HERE, before express.json(), to keep raw bytes.
+  // 3. Payment webhook, BEFORE express.json(): it must verify the exact signed bytes, so its
+  //    body stays a Buffer. The provider authenticates with the signature, not a JWT.
+  //    inflate: false refuses compressed bodies (415) instead of verifying decompressed bytes.
+  app.post('/api/payments/webhook',
+    express.raw({ type: () => true, limit: '64kb', inflate: false }),
+    paymentWebhook(deps))
 
   // 4. Every other body is JSON, parsed whatever Content-Type claims, so a client that
   //    forgets the header still works. Non-JSON bytes become 400 bad_json.

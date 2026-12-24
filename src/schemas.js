@@ -69,6 +69,16 @@ export const placeOrder = z.object({
 
 export const idempotencyKey = z.string().trim().min(1).max(200)
 
+// POST /api/payments/webhook, read only AFTER the signature is verified. An event ID is an
+// opaque provider string, compared exactly (not trimmed or lower-cased).
+const eventId = z.string().min(1).max(200).regex(/^\S+$/, 'must not contain whitespace')
+export const webhookEnvelope = z.object({ id: eventId, type: z.string().min(1).max(100) })
+export const paymentSucceeded = z.object({
+  id: eventId,
+  type: z.literal('payment.succeeded'),
+  data: z.object({ order_id: uuid, amount: money }), // amount in rupees, like the order total
+}).transform(e => ({ id: e.id, orderId: e.data.order_id, amountPaise: e.data.amount }))
+
 // POST /api/eval/actors. Bounds are choices for this exercise.
 const count = z.number().int().min(0).max(500).default(0)
 export const fixture = z.object({

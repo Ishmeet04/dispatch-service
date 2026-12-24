@@ -17,6 +17,7 @@
     "dev": "node --env-file-if-exists=.env --watch src/server.js",
     "migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
     "admin-token": "node --env-file-if-exists=.env scripts/admin-token.mjs",
+    "pay": "node --env-file-if-exists=.env scripts/pay.mjs",
     "services": "bash scripts/services.sh"
   },
   "dependencies": {

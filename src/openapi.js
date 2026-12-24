@@ -116,6 +116,35 @@ const schemas = {
       },
     },
   },
+  PaymentEvent: {
+    type: 'object',
+    required: ['id', 'type', 'data'],
+    properties: {
+      id: { type: 'string', description: 'Provider event ID. Each one is processed at most once.', example: 'evt_42' },
+      type: {
+        type: 'string', example: 'payment.succeeded',
+        description: 'Only payment.succeeded changes data; other signed types are acknowledged and ignored.',
+      },
+      data: {
+        type: 'object',
+        required: ['order_id', 'amount'],
+        properties: {
+          order_id: uuid,
+          amount: { type: 'number', description: 'Rupees, at most 2 decimals; must equal the order total', example: 250 },
+        },
+      },
+    },
+  },
+  WebhookReceipt: {
+    type: 'object',
+    properties: {
+      received: { type: 'boolean', example: true },
+      handled: { type: 'boolean', description: 'false for an event type this service ignores' },
+      event_id: { type: 'string', example: 'evt_42' },
+      order_id: uuid,
+      paid_at: time,
+    },
+  },
 }
 
 const parameters = {
@@ -136,7 +165,7 @@ export function buildSpec() {
     openapi: '3.0.3',
     info: {
       title: 'Tomato Live',
-      version: '0.2.0',
+      version: '0.3.0',
       description: 'Order dispatch and live tracking backend.\n\n' +
         '**Try it:** call `POST /api/eval/actors`, copy a token from the response, press ' +
         '**Authorize** and paste it. Every error has the shape ' +
@@ -146,6 +175,7 @@ export function buildSpec() {
       { name: 'System', description: 'Liveness, readiness and documentation' },
       { name: 'Evaluation', description: 'Test fixture, only when ENABLE_EVAL=true' },
       { name: 'Orders', description: 'Placement, lifecycle and reads' },
+      { name: 'Payments', description: 'Signed webhook from the mock payment provider' },
     ],
     security: [{ bearerAuth: [] }],
     components: {
@@ -191,6 +221,42 @@ export function buildSpec() {
             },
           },
           responses: { 200: { description: 'Created actors and their bearer tokens', content: json(ref('ActorFixtureResult')) }, ...errors(400, 422) },
+        },
+      },
+      '/api/payments/webhook': {
+        post: {
+          tags: ['Payments'],
+          summary: 'Payment webhook from the mock provider (signed, no JWT)',
+          description: 'Authenticated by `X-Signature: t=<unix seconds>,v1=<hex>`, where ' +
+            '`v1 = HMAC-SHA256(WEBHOOK_SECRET, "<t>.<raw body>")` over the exact bytes sent. ' +
+            'A timestamp more than 300 s from server time is refused. Each event ID is processed ' +
+            'once and the amount must equal the order total. The order stays PLACED with ' +
+            '`paid: true`, ready for the restaurant to accept. Swagger UI cannot compute the ' +
+            'signature: send one with `npm run pay -- <order-id> <amount>`.',
+          security: [],
+          parameters: [{
+            in: 'header', name: 'X-Signature', required: true, schema: { type: 'string' },
+            example: 't=1766563200,v1=9f2c…64 hex digits',
+          }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: ref('PaymentEvent'),
+                example: { id: 'evt_42', type: 'payment.succeeded', data: { order_id: '00000000-0000-4000-8000-000000000000', amount: 250 } },
+              },
+            },
+          },
+          responses: {
+            200: { description: 'Payment recorded (or an ignored event type acknowledged)', content: json(ref('WebhookReceipt')) },
+            400: problem('Signed body is not valid JSON'),
+            401: problem('Signature missing, malformed, wrong, or outside the 300-second window'),
+            404: problem('No such order'),
+            409: problem('Event already processed (replay), order already paid or closed, or amount does not match the total'),
+            413: problem('Body larger than 64kb'),
+            415: problem('Compressed bodies are not accepted'),
+            422: problem('Signed event is missing an ID, order ID or valid amount (see error.details)'),
+          },
         },
       },
       '/api/orders': {

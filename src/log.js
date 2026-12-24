@@ -1,10 +1,11 @@
 // Minimal structured logger: one JSON object per line. Easy to grep locally and to
 // ingest on a host. Never pass tokens, secrets or request bodies as fields.
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40, silent: 99 }
-const threshold = LEVELS[process.env.LOG_LEVEL ?? 'info'] ?? LEVELS.info
+// Read on every write, so a test harness can quiet the logs after this module is imported.
+const threshold = () => LEVELS[process.env.LOG_LEVEL ?? 'info'] ?? LEVELS.info
 
 function write(level, msg, fields) {
-  if (LEVELS[level] < threshold) return
+  if (LEVELS[level] < threshold()) return
   const line = JSON.stringify({ time: new Date().toISOString(), level, msg, ...fields })
   if (LEVELS[level] >= LEVELS.warn) process.stderr.write(line + '\n')
   else process.stdout.write(line + '\n')
