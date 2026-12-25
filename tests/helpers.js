@@ -105,3 +105,43 @@ export function pay(app, orderId, amount) {
   const raw = paymentEvent(orderId, amount)
   return deliver(app.base, raw, { 'X-Signature': signature(app.config.webhookSecret, raw) })
 }
+
+// ---------------------------------------------------------------- dispatch
+
+let worlds = 0
+// Actors in a fresh neighbourhood, 0.25 degrees (about 28 km) from the previous one, so riders
+// created by another test are never inside the 5 km dispatch radius.
+export async function world(app, { riders = 0, customers = 1, restaurants = 1, capacity = 2 } = {}) {
+  const near = { lat: 10 + 0.25 * worlds++, lng: 76.7 }
+  const res = await http(app.base)('POST', '/api/eval/actors', {
+    body: { riders, customers, restaurants, rider_capacity: capacity, near },
+  })
+  if (res.status !== 200) throw new Error('fixture failed: ' + res.status)
+  return { near, ...res.body }
+}
+
+// A point `meters` north of p (one degree of latitude is about 111.195 km).
+export const north = (p, meters) => ({ lat: +(p.lat + meters / 111_195).toFixed(7), lng: p.lng })
+
+export async function ping(app, rider, point) {
+  const res = await http(app.base)('POST', `/api/riders/${rider.id}/location`, { token: rider.token, body: point })
+  if (res.status !== 200) throw new Error('ping failed: ' + res.status)
+}
+
+export const liveKey = (app, rider) => `${app.config.ns}:live:${rider.id}`
+
+// Place, pay, accept and mark READY, so the order has its match task. Returns the order ID.
+export async function readyOrder(app, w, { customer = w.customers[0], shop = w.restaurants[0] } = {}) {
+  const call = http(app.base)
+  const placed = await call('POST', '/api/orders', {
+    token: customer.token, headers: { 'Idempotency-Key': randomUUID() },
+    body: { restaurant_id: shop.id, total: 250 },
+  })
+  const id = placed.body.id
+  if ((await pay(app, id, 250)).status !== 200) throw new Error('payment failed')
+  for (const status of ['ACCEPTED', 'READY']) {
+    const res = await call('POST', `/api/orders/${id}/status`, { token: shop.token, body: { status } })
+    if (res.status !== 200) throw new Error(`${status} failed: ${res.status}`)
+  }
+  return id
+}

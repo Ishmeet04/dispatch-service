@@ -7,6 +7,7 @@ import { HttpError, parse } from './errors.js'
 import * as S from './schemas.js'
 import { placeOrder, loadOrder, orderView, transition } from './orders.js'
 import { recordPing } from './geo.js'
+import { inbox, accept } from './dispatch.js'
 
 // A malformed ID cannot name an existing resource: answer 404 instead of a database error.
 function idParam(value, what) {
@@ -57,6 +58,17 @@ export function apiRouter(deps) {
       rider_id: req.actor.id, lat: point.lat, lng: point.lng,
       received_at: new Date(at).toISOString(), online_until: new Date(onlineUntil).toISOString(),
     })
+  })
+
+  // The rider's open invitations. The worker creates them; riders poll this inbox.
+  router.get('/riders/:id/offers', auth, requireSelfRider, async (req, res) => {
+    res.json({ offers: await inbox(deps, req.actor.id) })
+  })
+
+  // Accept one invitation. No body. The database clock decides whether the tap is in time.
+  router.post('/riders/:id/offers/:offerId/accept', auth, requireSelfRider, async (req, res) => {
+    const offerId = idParam(req.params.offerId, 'Offer')
+    res.json(orderView(await accept(deps, req.actor.id, offerId)))
   })
 
   return router

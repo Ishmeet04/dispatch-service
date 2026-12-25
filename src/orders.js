@@ -83,6 +83,11 @@ FROM orders o
 LEFT JOIN offers f ON f.order_id = o.id AND f.state IN ('ACCEPTED', 'FINISHED')
 WHERE o.id = $1`
 
+// The row behind orderView(). Pass a transaction client to read what that transaction wrote.
+export async function orderRow(db, id) {
+  return (await db.query(ORDER_ROW, [id])).rows[0]
+}
+
 export function canAccess(actor, row) {
   switch (actor.role) {
     case 'admin': return true
@@ -206,7 +211,7 @@ export async function transition(deps, actor, orderId, target) {
     await c.query('UPDATE orders SET status = $2, status_at = clock_timestamp() WHERE id = $1', [orderId, target])
     if (target === 'READY') {
       // Transactional outbox: the "find a rider" request commits WITH the status, or not at
-      // all. The worker's relay picks it up (Day 3); rider search never runs inside HTTP.
+      // all. The worker's relay (relay.js) picks it up; rider search never runs inside HTTP.
       await c.query("INSERT INTO dispatch_tasks (order_id, kind, due_at) VALUES ($1, 'match', clock_timestamp())", [orderId])
     } else if (target !== 'ACCEPTED') {
       // PICKED_UP, DELIVERED or CANCELLED: the order needs no more dispatch work. A queued job
@@ -226,7 +231,7 @@ export async function transition(deps, actor, orderId, target) {
       [orderId, target, rider])
     // Read back through the same view query, inside the transaction, so the response shows
     // exactly what this transaction committed.
-    return (await c.query(ORDER_ROW, [orderId])).rows[0]
+    return orderRow(c, orderId)
   })
   await notifyOrder(deps, orderId) // after COMMIT
   return row

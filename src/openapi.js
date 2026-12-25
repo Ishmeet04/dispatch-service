@@ -150,6 +150,22 @@ const schemas = {
       },
     },
   },
+  Offer: {
+    type: 'object',
+    required: ['offer_id', 'order_id'],
+    properties: {
+      offer_id: uuid,
+      order_id: uuid,
+      expires_at: { ...time, description: 'Accept before this; 30 seconds after the offer was made' },
+      seconds_left: { type: 'integer', description: 'From the database clock, so a wrong phone clock does not matter', example: 27 },
+      pickup: ref('Point'),
+    },
+  },
+  OfferList: {
+    type: 'object',
+    required: ['offers'],
+    properties: { offers: { type: 'array', items: ref('Offer') } },
+  },
   WebhookReceipt: {
     type: 'object',
     properties: {
@@ -165,6 +181,7 @@ const schemas = {
 const parameters = {
   OrderId: { in: 'path', name: 'id', required: true, schema: uuid },
   RiderId: { in: 'path', name: 'id', required: true, description: 'Must be the rider in the token', schema: uuid },
+  OfferId: { in: 'path', name: 'offerId', required: true, schema: uuid },
   IdempotencyKey: {
     in: 'header',
     name: 'Idempotency-Key',
@@ -181,7 +198,7 @@ export function buildSpec() {
     openapi: '3.0.3',
     info: {
       title: 'Tomato Live',
-      version: '0.3.0',
+      version: '0.4.0',
       description: 'Order dispatch and live tracking backend.\n\n' +
         '**Try it:** call `POST /api/eval/actors`, copy a token from the response, press ' +
         '**Authorize** and paste it. Every error has the shape ' +
@@ -192,7 +209,7 @@ export function buildSpec() {
       { name: 'Evaluation', description: 'Test fixture, only when ENABLE_EVAL=true' },
       { name: 'Orders', description: 'Placement, lifecycle and reads' },
       { name: 'Payments', description: 'Signed webhook from the mock payment provider' },
-      { name: 'Riders', description: 'Location pings (and offers from Day 3)' },
+      { name: 'Riders', description: 'Location pings, the offers inbox and accepting an offer' },
     ],
     security: [{ bearerAuth: [] }],
     components: {
@@ -257,6 +274,34 @@ export function buildSpec() {
             200: { description: 'Location stored', content: json(ref('LocationReceipt')) },
             ...errors(401, 403, 422),
             503: { description: 'Location store unavailable: retry (Retry-After: 1)', content: json(ref('Error')) },
+          },
+        },
+      },
+      '/api/riders/{id}/offers': {
+        get: {
+          tags: ['Riders'],
+          summary: 'The rider\'s open offers',
+          description: 'Only the rider in the token. Lists OPEN offers that are still inside their ' +
+            '30-second window, soonest deadline first; an empty list when there are none. The worker ' +
+            'creates offers when an order becomes READY: nearest online rider with a free slot first.',
+          parameters: [{ $ref: '#/components/parameters/RiderId' }],
+          responses: { 200: { description: 'Open offers', content: json(ref('OfferList')) }, ...errors(401, 403) },
+        },
+      },
+      '/api/riders/{id}/offers/{offerId}/accept': {
+        post: {
+          tags: ['Riders'],
+          summary: 'Accept an offer (no body)',
+          description: 'Only the invited rider, only while the offer is open, only within 30 seconds ' +
+            'by the database clock, and only while the rider is online (a ping in the last 60 s). ' +
+            'Exactly one tap wins; the order stays READY with `rider_id` set until the rider ' +
+            'collects the food (PICKED_UP). 409 codes: `offer_expired` (too late, even if the ' +
+            'worker has not closed it yet), `offer_closed` (already accepted, cancelled or ' +
+            'delivered), `rider_offline`. Another rider\'s offer answers 404, like a missing one.',
+          parameters: [{ $ref: '#/components/parameters/RiderId' }, { $ref: '#/components/parameters/OfferId' }],
+          responses: {
+            200: { description: 'Accepted: the order with rider_id', content: json(ref('Order')) },
+            ...errors(401, 403, 404, 409),
           },
         },
       },
