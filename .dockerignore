@@ -1,0 +1,13 @@
+# Keep the build context small and free of secrets. The Dockerfile copies only
+# package*.json, src/, migrations/ and scripts/.
+.git
+node_modules
+.env
+.env.*
+!.env.example
+tests
+examples
+coverage
+*.log
+.DS_Store
+Tomato-Live-*.pdf

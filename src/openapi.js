@@ -229,11 +229,25 @@ export function buildSpec() {
       '/ready': {
         get: {
           tags: ['System'],
-          summary: 'Readiness: PostgreSQL and Redis respond',
+          summary: 'Readiness: PostgreSQL, Redis and a dispatch worker are up',
+          description: 'Each check is ok, down, timeout or (worker only) missing: no worker heartbeat ' +
+            'in the last 15 seconds. `dispatch` counts tasks that were due more than 5 seconds ago ' +
+            'and have not been handled; a healthy worker keeps it at zero. Point a host\'s restart ' +
+            'health check at /health instead: a stopped worker is no reason to restart the API.',
           security: [],
           responses: {
-            200: { description: 'All dependencies respond' },
-            503: { description: 'At least one dependency is down; see checks' },
+            200: {
+              description: 'All checks ok',
+              content: json({
+                type: 'object',
+                properties: {
+                  status: { type: 'string', example: 'ready' },
+                  checks: { type: 'object', example: { database: 'ok', redis: 'ok', worker: 'ok' } },
+                  dispatch: { type: 'object', nullable: true, example: { overdue_tasks: 0, oldest_overdue_seconds: 0 } },
+                },
+              }),
+            },
+            503: { description: 'At least one check failed; status is "unavailable" and checks says which' },
           },
         },
       },
