@@ -22,6 +22,7 @@ const Env = z.object({
   REDIS_PREFIX: z.string().regex(/^[a-z0-9-]{1,40}$/, 'use lowercase letters, digits and hyphens')
     .default('tomato'),
   TRUST_PROXY: z.coerce.number().int().min(0).max(5).default(0),
+  WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(8),
 })
 
 export function loadConfig(env = process.env) {
@@ -46,5 +47,6 @@ export function loadConfig(env = process.env) {
     pgPoolMax: e.PG_POOL_MAX,
     ns: e.REDIS_PREFIX, // prefix for every Redis key and channel this deployment owns
     trustProxy: e.TRUST_PROXY, // proxy hops in front of the API (e.g. 1 on Render/Railway)
+    workerConcurrency: e.WORKER_CONCURRENCY, // dispatch jobs one worker process runs at once
   })
 }

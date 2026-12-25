@@ -145,3 +145,14 @@ export async function readyOrder(app, w, { customer = w.customers[0], shop = w.r
   }
   return id
 }
+
+// Polls fn until it returns something truthy, or fails after `timeout` ms.
+export async function eventually(fn, { timeout = 5000, every = 50, what = 'condition' } = {}) {
+  const end = Date.now() + timeout
+  for (;;) {
+    const value = await fn()
+    if (value) return value
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`)
+    await new Promise(resolve => setTimeout(resolve, every))
+  }
+}
