@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { startApp, http, world } from './helpers.js'
-import { rateLimit, take } from '../src/limits.js'
+import { LIMITS, rateLimit, take } from '../src/limits.js'
 
 test('token bucket: spend, refuse with a wait, refill over time', async () => {
   const app = await startApp()
@@ -56,17 +56,20 @@ test('the public fixture is limited per source address; RATE_LIMITS=off removes 
   const limited = await startApp()
   try {
     const call = http(limited.base)
-    const answers = await Promise.all(Array.from({ length: 61 }, () => call('POST', '/api/eval/actors', { body: {} })))
-    const codes = answers.map(res => res.status).sort()
-    assert.equal(codes.filter(c => c === 200).length, 60)
-    assert.equal(codes.filter(c => c === 429).length, 1)
+    const { burst, perMinute } = LIMITS.fixture
+    const started = Date.now()
+    const answers = await Promise.all(Array.from({ length: burst + 20 }, () => call('POST', '/api/eval/actors', { body: {} })))
+    const refilled = Math.ceil(((Date.now() - started) / 1000) * (perMinute / 60))
+    const passed = answers.filter(res => res.status === 200).length
+    assert.ok(passed >= burst && passed <= burst + refilled, `${passed} passed, ${refilled} tokens refilled`)
+    assert.ok(answers.some(res => res.status === 429), 'past the burst: 429')
   } finally {
     await limited.close()
   }
   const open = await startApp({ RATE_LIMITS: 'off' })
   try {
     const call = http(open.base)
-    const answers = await Promise.all(Array.from({ length: 70 }, () => call('POST', '/api/eval/actors', { body: {} })))
+    const answers = await Promise.all(Array.from({ length: LIMITS.fixture.burst + 20 }, () => call('POST', '/api/eval/actors', { body: {} })))
     assert.ok(answers.every(res => res.status === 200))
   } finally {
     await open.close()

@@ -7,11 +7,9 @@ an updating ETA.
 
 **Stack:** Node.js 24 · Express 5 · PostgreSQL 17 · Redis (GEO, Pub/Sub) · BullMQ 5 · Zod 4 · JWT
 
-> **Status: Day 3 of 5.** Authentication, idempotent orders, the signed payment webhook, the
-> order state machine, rider locations and dispatch are done: a worker process offers each READY
-> order to the nearest free rider, with 30-second offers and race-safe acceptance. Next: live
-> tracking over SSE with an ETA, and the AI support assistant. See [Feature status](#feature-status)
-> and [ARCHITECTURE.md](ARCHITECTURE.md).
+> **Status:** every mandatory requirement (M1 to M7), both good-to-haves and all three bonus
+> features are implemented and tested. Measured results are in [docs/RESULTS.md](docs/RESULTS.md),
+> the design in [ARCHITECTURE.md](ARCHITECTURE.md). Live link: added after deployment.
 
 ## Feature status
 
@@ -21,12 +19,14 @@ an updating ETA.
 | M2 Order state machine, idempotent creation | ✅ Day 1 (creation) · Day 2 (transitions, cancellation) | `src/orders.js` |
 | M3 Rider locations in Redis GEO, offline after 60 s | ✅ Day 2 (pings, presence, nearest-rider search) | `src/geo.js` |
 | M4 Dispatch: nearest rider, 30 s offers, capacity-safe | ✅ Day 3 | `src/dispatch.js`, `src/relay.js`, `src/jobs.js`, `src/worker.js` |
-| M5 Live tracking over SSE with ETA | ⏳ Day 4 | `src/tracking.js` |
+| M5 Live tracking over SSE with ETA | ✅ Day 4 | `src/tracking.js`, `src/eta.js` |
 | M6 Signed, idempotent payment webhook | ✅ Day 2 | `src/payments.js` |
-| M7 AI support from real order data | ⏳ Day 4 | `src/support.js` |
-| G1 Integration tests for dispatch races | ✅ Day 3 | `tests/dispatch.test.js`, `tests/worker.test.js`, `tests/races.test.js` |
+| M7 AI support from real order data, delay reasons for ops | ✅ Day 4 | `src/support.js` |
+| G1 Integration tests for dispatch races | ✅ Day 3 · audit Day 4 | `tests/dispatch.test.js`, `tests/worker.test.js`, `tests/races.test.js`, `scripts/audit.mjs` |
 | G2 Simulator: 200 orders, 100 moving riders | ✅ the kit's script passes against this code ([results](#measured-results)) | `scripts/simulate.mjs` |
-| Bonus: batching, surge radius, rate limiting | ⏳ Day 5 | |
+| Bonus: two orders on one route | ✅ Day 4 | `src/route.js` |
+| Bonus: surge-aware radius | ✅ Day 4 | `src/dispatch.js`, `migrations/002_offer_distance.sql` |
+| Bonus: rate limiting | ✅ Day 4 | `src/limits.js` |
 
 ## Quick start
 
@@ -52,8 +52,10 @@ npm run migrate                 # applies migrations/*.sql once each
 npm start                       # terminal 1: the API, http://127.0.0.1:8000/docs
 npm run worker                  # terminal 2: outbox relay + dispatch worker
 npm test                        # unit + integration tests (needs the services, not the API)
-npm run check -- 6              # workbook HTTP checks 1..6 against the running API and worker
+npm run check -- 8              # workbook HTTP checks 1..8 against the running API and worker
 npm run deadlines               # 62 s: a late tap is refused, the offer moves on, a silent rider is skipped
+npm run simulate                # 200 orders, 100 moving riders (see Measured results)
+npm run audit                   # proves from the database: no order had two riders, nobody over capacity
 ```
 
 Stop the services with `docker compose stop` or `npm run services -- stop`. Data persists.
@@ -100,9 +102,20 @@ curl -s -X POST $B/api/orders/$ORDER/status -H "Authorization: Bearer $RIDER_TOK
 
 The worker must be running for the offer to appear (within about a second of READY).
 
+Watch the order live and ask support about it (in a second terminal, before PICKED_UP):
+
+```sh
+curl -N $B/api/orders/$ORDER/track -H "Authorization: Bearer $CUSTOMER_TOKEN"
+                          # event: snapshot, then status and location frames with eta_seconds
+curl -s -X POST $B/api/support/ask -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -d "{\"order_id\":\"$ORDER\",\"question\":\"why is my order late?\"}"
+                          # answer, tool_calls, evidence and the delay category
+curl -s $B/api/riders/$RIDER/route -H "Authorization: Bearer $RIDER_TOKEN"   # the rider's stops
+```
+
 Bodies are read as JSON even without a `Content-Type` header.
 
-## API (implemented so far)
+## API
 
 | Method and path | Who | Success | Errors |
 | --- | --- | --- | --- |
@@ -117,6 +130,14 @@ Bodies are read as JSON even without a `Content-Type` header.
 | `POST /api/riders/{id}/location` | that rider | 200 stored, online for 60 s | 401 · 403 · 422 · 503 retry |
 | `GET /api/riders/{id}/offers` | that rider | 200 `{"offers":[{"offer_id","order_id","expires_at","seconds_left","pickup"}]}` | 401 · 403 |
 | `POST /api/riders/{id}/offers/{offerId}/accept` | that rider | 200 the order with `rider_id`, still READY | 401 · 403 · 404 not this rider's offer · 409 `offer_expired`, `offer_closed`, `rider_offline` |
+| `GET /api/riders/{id}/route` | that rider | 200 every stop of the orders they carry, in planned order, with ETAs | 401 · 403 |
+| `GET /api/orders/{id}/track` | owning customer, admin | 200 `text/event-stream`: `snapshot`, `status`, `location` frames | 401 · 403 · 404 · 429 |
+| `POST /api/support/ask` | owning customer, admin | 200 `answer`, `intent`, `status`, `eta_seconds`, `tool_calls`, `evidence` (`delay` for why) | 401 · 403 · 404 · 422 incl. `question_not_understood` · 429 |
+| `GET /api/ops/orders/{id}/delay` | admin | 200 delay category and evidence for one order | 401 · 403 · 404 |
+| `GET /api/ops/delays?limit=50` | admin | 200 open orders past their promised time, with counts per category | 401 · 403 · 422 |
+
+Location pings, support questions, new tracking streams and the fixture can also answer 429
+`rate_limited` with `Retry-After` ([limits](#rate-limits)).
 
 **Order lifecycle** (`POST /api/orders/{id}/status`, body `{"status":"READY"}`)
 
@@ -157,6 +178,51 @@ Any other move, including repeating the current status, is 409 `illegal_transiti
   the worker searches again every second.
 - Riders see offers by polling `GET /api/riders/{id}/offers`. Accepting does not change the order
   status: the order stays READY, with `rider_id` set, until the rider marks it PICKED_UP.
+- **Surge:** when 10 or more orders are waiting for a rider, the search radius grows to 10 km,
+  still nearest first. Offers show `distance_km` and `surge`.
+
+**Live tracking** (`GET /api/orders/{id}/track`, Server-Sent Events)
+
+- The first frame is `event: snapshot` with the whole order view. Then `event: status` (with
+  `id:` = event sequence number) for each lifecycle change, and `event: location` when the
+  rider moves, goes silent or their route changes. The stream ends after DELIVERED or CANCELLED.
+- Every frame has `status`, `rider_location` (`lat`, `lng`, `last_seen`) while a rider is
+  assigned and online, `rider_online`, `eta_seconds` and `eta`. `GET /api/orders/{id}` returns
+  the same view.
+- Reconnect with `Last-Event-ID` (EventSource does it automatically): missed status changes are
+  replayed with `historical: true`, then a fresh snapshot follows.
+- ETA: 180 s per km (20 km/h, straight line) plus 45 s per stop. Before a rider is assigned it
+  adds the kitchen time left and 180 s to find a rider. `null` when unpaid, cancelled, or when the
+  assigned rider has not pinged for 60 s; `0` once delivered. The full table is in
+  [ARCHITECTURE.md](ARCHITECTURE.md#eta).
+
+**Support assistant** (`POST /api/support/ask`, body `{"order_id","question"}`)
+
+- Two intents: *where is my order?* and *why is it late?*, recognised by a small Naive Bayes
+  model that runs locally. A question it cannot place is 422 `question_not_understood`.
+- Answers come only from two tools, listed in `tool_calls`: `get_order` (the live order view)
+  and `classify_delay` (category and evidence). The answer sentence is a template filled with
+  their results, so it can never state a status the database does not have.
+- Delay categories: `CLOSED`, `PAYMENT_PENDING`, `AWAITING_RESTAURANT`, `PREPARATION`,
+  `OFFER_TIMEOUT`, `AWAITING_RIDER`, `STALE_LOCATION`, `AWAITING_PICKUP`, `IN_TRANSIT`. Ops see them
+  per order and for every overdue order on `/api/ops/...`.
+
+**Two orders on one route:** a rider with capacity 2 who carries two orders follows one planned
+route: the shortest order of stops in which each pickup comes before its drop-off.
+`GET /api/riders/{id}/route` shows the rider the whole plan; each customer's ETA counts the stops
+before theirs.
+
+### Rate limits
+
+| Group | Limit | Per |
+| --- | --- | --- |
+| Location pings | 120 a minute (a 5 s cadence needs 12) | rider |
+| Support questions | 60 a minute | actor |
+| New tracking streams | 60 a minute, burst 30 | actor |
+| Evaluation fixture | 300 a minute | source IP |
+
+Token buckets in Redis, one atomic Lua script per request. Over the limit: 429 `rate_limited`
+with `Retry-After`. If Redis is down, requests are let through. `RATE_LIMITS=off` disables them.
 
 ## Tests
 
@@ -175,21 +241,29 @@ Any other move, including repeating the current status, is 409 `illegal_transiti
 | `tests/dispatch.test.js` | the dispatch rules called directly: nearest eligible rider, duplicate, stale and early jobs, waiting, accept (8 taps, offline, another rider), the exact deadline, expiry and cooldown, cancellation, capacity, slot reuse, the inbox |
 | `tests/worker.test.js` | the background path end to end: heartbeat in `/ready`, READY to offer with no direct call, expiry to the next rider, recovery of a task claimed by a crashed relay |
 | `tests/races.test.js` | two dispatchers on one database (60 orders, 50 slots), check 6, cancel against accept in both commit orders, the presence boundary |
+| `tests/tracking.test.js`, `tests/stream.test.js` | the ETA rules and the order view lifecycle; the SSE stream: auth before headers, frames, `Last-Event-ID` replay, terminal snapshot, listener cleanup, backpressure |
+| `tests/support.test.js` | intent table, every delay category, the full lifecycle through `/support/ask` and the ops routes |
+| `tests/surge.test.js`, `tests/route.test.js`, `tests/limits.test.js` | bonus features: surge radius, the route planner against brute force (500 random cases) and one rider with two orders end to end, token buckets and fail-open |
+| `tests/audit.test.js` | the audit's history replay catches over-capacity, two riders and slots freed for the wrong rider |
 | `tests/unit.test.js` | money, fingerprint, config, tokens, promise time |
 | `tests/guards.test.js`, `tests/eta.test.js` | the workbook kit's database lab and ETA example |
 
 ## Measured results
 
 `npm run simulate` (the workbook kit's load generator) against the API and one worker on a
-laptop with local PostgreSQL 17 and Redis: 100 moving riders with capacity 2, each run starting
-with no other rider online. The simulator fails the run on any double assignment or capacity
-breach; none of these runs had an offer expire.
+laptop (Apple M2, 8 GB) with local PostgreSQL 17 and Redis: 100 moving riders with capacity 2,
+rate limits on, each run starting with no other rider online. The simulator fails the run on any
+double assignment, capacity breach or failed request; `npm run audit` then checks the database.
+Details and the audit output: [docs/RESULTS.md](docs/RESULTS.md).
 
-| Orders | Arriving over | Delivered | Peak orders per rider | p95 READY → accepted | Total |
-| --- | --- | --- | --- | --- | --- |
-| 200 | 10 s | 200 | 2 | 1.1 s | 17 s |
-| 300 | 10 s | 300 | 2 | 2.1 s | 18 s |
-| 300 | 60 s | 300 | 2 | 1.1 s | 67 s |
+| Orders | Arriving over | Delivered | Double assignments | Peak orders per rider | p95 READY → offer | p95 READY → accepted | Total |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 200 | 10 s | 200 | 0 | 2 of 2 | 0.21 s | 1.1 s | 17 s |
+| 300 | 100 s (the evaluation's shape) | 300 | 0 | 2 of 2 | 0.21 s | 1.1 s | 107 s |
+| 300 | at once | 300 | 0 | 2 of 2 | 7.6 s | 8.4 s | 16 s |
+
+The burst needs 300 rider slots and the fleet has 200, so the last orders wait for a delivery to
+finish; the surge radius was on for 298 of its 300 offers.
 
 Simulated riders poll their inbox once a second, so about 1 s of each p95 is that interval.
 Back-to-back runs are slower: riders from the previous run count as online for up to 60 s after
@@ -211,7 +285,7 @@ Only the API needs a public HTTPS address.
 
 Both processes need `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET` (private; `openssl rand -hex 32`)
 and `WEBHOOK_SECRET=whsec_aiopen_r2_test`. The API also needs `ENABLE_EVAL=true` (evaluation only)
-and `TRUST_PROXY=1` behind the host's proxy. Redis must use `maxmemory-policy noeviction`
+and `TRUST_PROXY=1` behind the host's proxy (rate limits for the fixture key on the client IP). Redis must use `maxmemory-policy noeviction`
 (BullMQ needs it) and should persist data (AOF). Keep the sum of `PG_POOL_MAX` over all processes
 below the database's connection limit.
 
@@ -242,11 +316,16 @@ src/
   payments.js   signed payment webhook: raw bytes, HMAC, replay protection
   geo.js        rider locations in Redis: pings, presence, nearest-rider search, cleanup
   notify.js     post-commit Pub/Sub wake-ups for tracking streams
+  tracking.js   the one order view (status, rider, ETA) and the SSE stream
+  route.js      route planner for a rider carrying several orders (batching)
+  support.js    support assistant: intent, tools, delay categories, ops reports
+  limits.js     token-bucket rate limits in Redis
   eta.js        distance and time assumptions
   health.js     liveness and readiness (database, Redis, worker heartbeat, overdue tasks)
   openapi.js    API documentation served at /docs
-migrations/     SQL migrations (001_init.sql is the full data model)
-scripts/        migrate, admin-token, pay (mock provider), services (no Docker), doctor, check, simulate
+migrations/     SQL migrations (001_init.sql is the data model, 002 adds offer distance and surge)
+scripts/        migrate, admin-token, pay (mock provider), services (no Docker), doctor, check, simulate, audit
+docs/           RESULTS.md: simulator runs and audit evidence
 tests/          unit and integration tests (+ the workbook's database lab)
 examples/       reference SQL and JS from the workbook kit
 Dockerfile      one image for the API and the worker (see Deploy)
@@ -262,3 +341,12 @@ by me, and verified by the tests and checks listed.
 | 2026-12-23 | Claude Code (Claude Opus 5.5) | Set up local services without Docker; wrote the Day 1 modules (config, db, auth, schemas, fixture, orders, OpenAPI), the migration runner, the tests and these docs, following the Tomato Live workbook | `npm test` 24/24, workbook checks 1–3 pass |
 | 2026-12-24 | Claude Code (Claude Opus 5.5) | Wrote the Day 2 modules (payment webhook, `transition()` state machine, Redis GPS store), the mock-payment script, their tests and these docs, following workbook pages 12–15 | `npm test` 57/57, workbook check 4 passes, check 5 reaches the offers step (Day 3) |
 | 2026-12-25 | Claude Code (Claude Opus 5.5) | Wrote the Day 3 modules (dispatch rules, outbox relay, BullMQ worker process with a heartbeat), the offers routes, the dispatch, worker and race tests, the Dockerfile and these docs, following workbook pages 15–21 and 27 | `npm test` 80/80; workbook checks 5 and 6 and `npm run deadlines` pass; simulator results above |
+| 2026-12-26 | Claude Code (Claude Opus 5.5) | Wrote the Day 4 modules (ETA and the shared order view, the SSE stream, the support assistant and ops routes, rate limits, surge radius, the route planner), the audit script, their tests, docs/RESULTS.md and these docs, following workbook pages 22–25 | `npm test` 113/113; workbook checks 1–8 and `npm run deadlines` pass; simulator runs and audit in docs/RESULTS.md |
+
+## What I'd do next
+
+- Deploy, then run the simulator and the audit against the live database.
+- Wake waiting orders when a rider pings or delivers, instead of re-checking them every second.
+- Give batching a detour limit, so a second order can never make the first customer much later.
+- Replace straight-line ETAs with a routing service and learn kitchen times per restaurant.
+- Let an LLM phrase support answers from the same tool results, keeping the template as a check.

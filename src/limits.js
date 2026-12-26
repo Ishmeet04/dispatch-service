@@ -11,9 +11,11 @@ import { log } from './log.js'
 export const LIMITS = Object.freeze({
   // A rider pings every 5 s = 12 per minute; 120 leaves ten times that headroom.
   ping: { perMinute: 120, burst: 120, by: 'actor', what: 'location updates' },
-  support: { perMinute: 30, burst: 30, by: 'actor', what: 'support questions' },
+  support: { perMinute: 60, burst: 60, by: 'actor', what: 'support questions' },
   stream: { perMinute: 60, burst: 30, by: 'actor', what: 'new tracking streams' },
-  fixture: { perMinute: 60, burst: 60, by: 'ip', what: 'fixture requests' },
+  // Generous on purpose: an automated test suite creates actors for every case. ENABLE_EVAL
+  // is the real protection; this only stops a runaway script.
+  fixture: { perMinute: 300, burst: 300, by: 'ip', what: 'fixture requests' },
 })
 const IDLE_MS = 120_000 // an idle bucket refills completely within 60 s, so it can expire after 120 s
 
