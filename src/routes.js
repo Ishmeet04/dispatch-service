@@ -5,7 +5,8 @@ import express from 'express'
 import { authenticate, requireRole, requireSelfRider } from './auth.js'
 import { HttpError, parse } from './errors.js'
 import * as S from './schemas.js'
-import { placeOrder, loadOrder, orderView, transition } from './orders.js'
+import { placeOrder, loadOrder, transition } from './orders.js'
+import { present, readOrder } from './tracking.js'
 import { recordPing } from './geo.js'
 import { inbox, accept } from './dispatch.js'
 
@@ -30,15 +31,15 @@ export function apiRouter(deps) {
     const key = parse(S.idempotencyKey, rawKey, 'Idempotency-Key must be 1-200 characters')
     const order = parse(S.placeOrder, req.body)
     const { id, created } = await placeOrder(deps, req.actor, order, key)
-    const view = orderView(await loadOrder(deps.pool, req.actor, id))
+    const view = await present(deps, await loadOrder(deps.pool, req.actor, id))
     if (created) res.status(201).location(`/api/orders/${id}`)
     else res.status(200).set('Idempotent-Replayed', 'true')
     res.json(view)
   })
 
+  // The shared view (tracking.js): status, payment, the assigned rider's live point and ETA.
   router.get('/orders/:id', auth, async (req, res) => {
-    const row = await loadOrder(deps.pool, req.actor, idParam(req.params.id, 'Order'))
-    res.json(orderView(row))
+    res.json(await readOrder(deps, req.actor, idParam(req.params.id, 'Order')))
   })
 
   // Move an order through its lifecycle, e.g. {"status":"READY"}. transition() holds every
@@ -46,7 +47,7 @@ export function apiRouter(deps) {
   router.post('/orders/:id/status', auth, async (req, res) => {
     const id = idParam(req.params.id, 'Order')
     const { status } = parse(S.statusChange, req.body)
-    res.json(orderView(await transition(deps, req.actor, id, status)))
+    res.json(await present(deps, await transition(deps, req.actor, id, status)))
   })
 
   // GPS ping, about every 5 s per rider. Redis only: no PostgreSQL row per ping, so 100 riders
@@ -68,7 +69,7 @@ export function apiRouter(deps) {
   // Accept one invitation. No body. The database clock decides whether the tap is in time.
   router.post('/riders/:id/offers/:offerId/accept', auth, requireSelfRider, async (req, res) => {
     const offerId = idParam(req.params.offerId, 'Offer')
-    res.json(orderView(await accept(deps, req.actor.id, offerId)))
+    res.json(await present(deps, await accept(deps, req.actor.id, offerId)))
   })
 
   return router

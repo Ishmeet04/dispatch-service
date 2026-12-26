@@ -77,8 +77,9 @@ export async function placeOrder({ pool }, actor, order, idemKey) {
 
 // LEFT JOIN, not JOIN: an order with no accepted offer must still be returned.
 // OPEN invitations are not joined, so they stay private to the invited rider.
+// `now` is the database clock at the same instant, for the ETA (see tracking.js).
 const ORDER_ROW = `
-SELECT o.*, f.rider_id
+SELECT o.*, f.rider_id, clock_timestamp() AS now
 FROM orders o
 LEFT JOIN offers f ON f.order_id = o.id AND f.state IN ('ACCEPTED', 'FINISHED')
 WHERE o.id = $1`

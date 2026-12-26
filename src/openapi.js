@@ -86,7 +86,35 @@ const schemas = {
       created_at: time,
       updated_at: { ...time, description: 'When the current status began' },
       paid_at: { ...time, nullable: true },
-      promised_at: time,
+      promised_at: { ...time, description: 'Fixed at placement: created_at + 1200 s + 180 s per km. "Late" means after this.' },
+      rider_location: {
+        ...ref('RiderLocation'),
+        nullable: true,
+        description: 'The assigned rider\'s latest point while the order is open. null before assignment, ' +
+          'after 60 s without a ping, and once the order is delivered or cancelled.',
+      },
+      rider_online: {
+        type: 'boolean', nullable: true,
+        description: 'false when the assigned rider has not pinged for 60 s (the assignment stays). ' +
+          'null when no rider is assigned or the order is closed.',
+      },
+      eta_seconds: {
+        type: 'integer', nullable: true, example: 106,
+        description: 'Seconds until delivery: 180 s per km at 20 km/h plus 45 s per stop, plus kitchen and ' +
+          'dispatch allowances before a rider is assigned. 0 once delivered. null when unpaid, cancelled, ' +
+          'or the assigned rider is silent.',
+      },
+      eta: { ...time, nullable: true, description: 'now + eta_seconds (UTC); the delivery time once delivered' },
+      delivered_at: { ...time, nullable: true },
+    },
+  },
+  RiderLocation: {
+    type: 'object',
+    properties: {
+      lat: { type: 'number', example: 30.647 },
+      lng: { type: 'number', example: 76.73 },
+      online: { type: 'boolean', example: true },
+      last_seen: { ...time, description: 'Server time of the ping this point came from' },
     },
   },
   ActorFixture: {
@@ -390,8 +418,9 @@ export function buildSpec() {
       '/api/orders/{id}': {
         get: {
           tags: ['Orders'],
-          summary: 'Read an order',
-          description: 'Allowed for the owning customer, the owning restaurant, the assigned rider and admins.',
+          summary: 'Read an order, with the rider\'s live point and ETA',
+          description: 'Allowed for the owning customer, the owning restaurant, the assigned rider and admins. ' +
+            'The same view is sent by the tracking stream and used by the support assistant.',
           parameters: [{ $ref: '#/components/parameters/OrderId' }],
           responses: { 200: { description: 'The order', content: json(ref('Order')) }, ...errors(401, 403, 404) },
         },
