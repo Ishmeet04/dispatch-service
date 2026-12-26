@@ -12,7 +12,7 @@
 // and returns quietly when the revision has moved on, so duplicate and late jobs are harmless.
 import { tx } from './db.js'
 import { conflict, notFound } from './errors.js'
-import { candidates, keys } from './geo.js'
+import { candidates, keys, RADIUS_KM } from './geo.js'
 import { orderRow } from './orders.js'
 import { notifyOrder } from './notify.js'
 import { log } from './log.js'
@@ -20,6 +20,10 @@ import { log } from './log.js'
 export const OFFER_SECONDS = 30 // the brief: accept within 30 seconds or the order moves on
 export const COOLDOWN_SECONDS = 60 // a rider who let an offer expire is skipped for that order
 export const RETRY_SECONDS = 1 // nobody free: search again this much later
+// Surge (bonus, workbook p. 25): when this many orders are waiting for a rider at once, search
+// twice as far. Nearest-first ordering is kept, so the extra radius only adds riders at the end.
+export const SURGE_BACKLOG = 10
+export const SURGE_RADIUS_KM = 10
 
 // ---------------------------------------------------------------- SQL (workbook pp. 16-20)
 
@@ -52,8 +56,8 @@ WITH free AS (
     WHERE f.rider_id = r.id AND f.slot = s.n AND f.state IN ('OPEN', 'ACCEPTED'))
   ORDER BY s.n LIMIT 1
 ), instant AS MATERIALIZED (SELECT clock_timestamp() AS ts)
-INSERT INTO offers (order_id, rider_id, rider_capacity, slot, created_at, expires_at)
-SELECT o.id, free.id, free.capacity, free.n, ts, ts + interval '${OFFER_SECONDS} seconds'
+INSERT INTO offers (order_id, rider_id, rider_capacity, slot, created_at, expires_at, distance_km, surge)
+SELECT o.id, free.id, free.capacity, free.n, ts, ts + interval '${OFFER_SECONDS} seconds', $4::float8, $5::boolean
 FROM orders o CROSS JOIN free CROSS JOIN instant
 WHERE o.id = $1 AND o.status = 'READY' AND ts < $3::timestamptz
   AND NOT EXISTS (
@@ -102,6 +106,16 @@ WHERE o.id = $1 AND o.status = 'READY' AND f.order_id = o.id
   AND instant.ts < f.expires_at AND instant.ts < $4::timestamptz
 RETURNING f.*`
 
+// The dispatch backlog: match tasks already due at the database clock (partial index match_due).
+const BACKLOG = "SELECT count(*)::int AS waiting FROM dispatch_tasks WHERE kind = 'match' AND due_at <= clock_timestamp()"
+
+// The radius for this search: 5 km normally, 10 km while 10 or more orders are waiting.
+export async function searchRadius(pool) {
+  const { rows: [{ waiting }] } = await pool.query(BACKLOG)
+  const surge = waiting >= SURGE_BACKLOG
+  return { km: surge ? SURGE_RADIUS_KM : RADIUS_KM, surge, waiting }
+}
+
 // Reads the order and task rows under lock, in the global order.
 async function lockOrderAndTask(c, orderId) {
   const { rows: [order] } = await c.query('SELECT status FROM orders WHERE id = $1 FOR UPDATE', [orderId])
@@ -133,12 +147,14 @@ export async function match(deps, { orderId, rev }) {
   if (!task || task.rev !== rev || task.kind !== 'match' || task.status !== 'READY') {
     return { outcome: 'stale' }
   }
-  // 2. Rank riders from the pickup point (Redis), outside any transaction.
-  const ranked = await candidates(deps, { lat: task.pickup_lat, lng: task.pickup_lng })
+  // 2. Rank riders from the pickup point (Redis), outside any transaction. The radius widens
+  //    from 5 to 10 km while the backlog is 10 or more (surge).
+  const radius = await searchRadius(pool)
+  const ranked = await candidates(deps, { lat: task.pickup_lat, lng: task.pickup_lng }, radius.km)
   const free = await looksFree(pool, orderId, ranked)
   // 3. One short transaction per rider, nearest first, until one reservation succeeds.
   for (const rider of free) {
-    const result = await offerTo(deps, orderId, rev, rider)
+    const result = await offerTo(deps, orderId, rev, rider, radius.surge)
     if (result.outcome !== 'busy') return result
   }
   // 4. Nobody free right now: keep the order waiting and search again shortly.
@@ -152,9 +168,10 @@ async function looksFree(pool, orderId, ranked) {
   return ranked.filter(r => free.has(r.id)) // keeps nearest-first order
 }
 
-// Tries ONE rider in its own transaction. `rider` is a candidates() entry { id, liveUntil }.
+// Tries ONE rider in its own transaction. `rider` is a candidates() entry { id, km, liveUntil }.
 // 'busy' means this rider cannot take it (no slot, silent, cooling down): try the next one.
-export async function offerTo({ pool }, orderId, rev, rider) {
+// The offer records the rider's distance and whether the surge radius was in force.
+export async function offerTo({ pool }, orderId, rev, rider, surge = false) {
   const result = await tx(pool, async c => {
     const { order, task } = await lockOrderAndTask(c, orderId)
     if (order?.status !== 'READY' || task?.rev !== rev || task.kind !== 'match') return { outcome: 'stale' }
@@ -170,12 +187,12 @@ export async function offerTo({ pool }, orderId, rev, rider) {
     }
     await c.query('SELECT 1 FROM riders WHERE id = $1 FOR UPDATE', [rider.id])
     // A NEW statement after the rider lock, so it sees every slot committed while we waited.
-    const { rows: [offer] } = await c.query(RESERVE, [orderId, rider.id, rider.liveUntil])
+    const { rows: [offer] } = await c.query(RESERVE, [orderId, rider.id, rider.liveUntil, rider.km ?? null, surge])
     if (!offer) return { outcome: 'busy' }
     const armed = await c.query(ARM, [orderId, rev, offer.id])
     if (armed.rowCount !== 1) throw new Error('dispatch task changed while locked') // rolls back
     await event(c, orderId, 'offered', rider.id)
-    return { outcome: 'offered', offerId: offer.id, riderId: rider.id, slot: offer.slot }
+    return { outcome: 'offered', offerId: offer.id, riderId: rider.id, slot: offer.slot, km: rider.km ?? null, surge }
   })
   if (result.outcome === 'offered') log.info('offer created', { orderId, ...result })
   return result
@@ -227,7 +244,7 @@ export async function expire(deps, { orderId, rev }) {
 // The rider's OPEN offers that are still inside their window, soonest deadline first.
 export async function inbox({ pool }, riderId) {
   const { rows } = await pool.query(
-    `SELECT f.id, f.order_id, f.expires_at, o.pickup_lat, o.pickup_lng,
+    `SELECT f.id, f.order_id, f.expires_at, f.distance_km, f.surge, o.pickup_lat, o.pickup_lng,
             ceil(extract(epoch FROM f.expires_at - clock_timestamp()))::int AS seconds_left
      FROM offers f JOIN orders o ON o.id = f.order_id
      WHERE f.rider_id = $1 AND f.state = 'OPEN' AND f.expires_at > clock_timestamp()
@@ -238,6 +255,8 @@ export async function inbox({ pool }, riderId) {
     expires_at: r.expires_at.toISOString(),
     seconds_left: r.seconds_left, // from the database clock, so a wrong phone clock cannot mislead
     pickup: { lat: r.pickup_lat, lng: r.pickup_lng },
+    distance_km: r.distance_km === null ? null : Math.round(r.distance_km * 100) / 100, // rider -> pickup
+    surge: r.surge,
   }))
 }
 

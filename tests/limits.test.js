@@ -29,11 +29,18 @@ test("exhausting rider A's ping allowance leaves rider B and other routes unaffe
     const w = await world(app, { riders: 2 })
     const [a, b] = w.riders
     const pingAs = rider => call('POST', `/api/riders/${rider.id}/location`, { token: rider.token, body: w.near })
-    for (let round = 0; round < 12; round++) {
-      const codes = await Promise.all(Array.from({ length: 10 }, () => pingAs(a)))
-      assert.ok(codes.every(res => res.status === 200), 'the first 120 pings pass')
+    // Ping until the first refusal. The bucket refills 2 tokens a second while we ping, so
+    // allow for what came back during the run.
+    const started = Date.now()
+    let passed = 0
+    let denied
+    while (!denied && passed < 300) {
+      const answers = await Promise.all(Array.from({ length: 10 }, () => pingAs(a)))
+      passed += answers.filter(res => res.status === 200).length
+      denied = answers.find(res => res.status !== 200)
     }
-    const denied = await pingAs(a)
+    const refilled = Math.ceil(((Date.now() - started) / 1000) * 2)
+    assert.ok(passed >= 120 && passed <= 120 + refilled, `${passed} pings passed, ${refilled} tokens refilled`)
     assert.equal(denied.status, 429)
     assert.equal(denied.body.error.code, 'rate_limited')
     assert.ok(Number(denied.headers.get('retry-after')) >= 1, 'Retry-After says when to come back')

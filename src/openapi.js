@@ -192,6 +192,10 @@ const schemas = {
       expires_at: { ...time, description: 'Accept before this; 30 seconds after the offer was made' },
       seconds_left: { type: 'integer', description: 'From the database clock, so a wrong phone clock does not matter', example: 27 },
       pickup: ref('Point'),
+      distance_km: { type: 'number', nullable: true, example: 1.24,
+        description: 'Straight-line distance from the rider to the pickup when the offer was made' },
+      surge: { type: 'boolean', example: false,
+        description: 'True when the search radius was widened from 5 to 10 km because 10 or more orders were waiting' },
     },
   },
   OfferList: {
@@ -406,7 +410,8 @@ export function buildSpec() {
           summary: 'The rider\'s open offers',
           description: 'Only the rider in the token. Lists OPEN offers that are still inside their ' +
             '30-second window, soonest deadline first; an empty list when there are none. The worker ' +
-            'creates offers when an order becomes READY: nearest online rider with a free slot first.',
+            'creates offers when an order becomes READY: nearest online rider with a free slot first, ' +
+            'within 5 km, or 10 km while 10 or more orders are waiting for a rider (surge).',
           parameters: [{ $ref: '#/components/parameters/RiderId' }],
           responses: { 200: { description: 'Open offers', content: json(ref('OfferList')) }, ...errors(401, 403) },
         },
