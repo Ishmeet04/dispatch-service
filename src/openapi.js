@@ -425,6 +425,37 @@ export function buildSpec() {
           responses: { 200: { description: 'The order', content: json(ref('Order')) }, ...errors(401, 403, 404) },
         },
       },
+      '/api/orders/{id}/track': {
+        get: {
+          tags: ['Orders'],
+          summary: 'Live tracking stream (Server-Sent Events)',
+          description: [
+            'Owning customer or admin. Ownership is checked before the stream starts, so a stranger gets a JSON 403.',
+            'Frames (each `data:` is JSON):',
+            '- `snapshot`: the whole order view (same as GET /api/orders/{id}). First frame, after a replay, and when the order changes without a status change (payment, rider assigned).',
+            '- `status`: a status change, `id:` = its event number. The newest carries the full view; replayed older ones carry `historical: true` and no GPS.',
+            '- `location`: the assigned rider moved, went silent (rider_online false, no ETA) or came back. No `id:`.',
+            'The stream ends after DELIVERED (eta_seconds 0, rider_location null) or CANCELLED. An already closed order gets one snapshot.',
+            'Reconnect with `Last-Event-ID: <last id>` to replay missed status changes. An idle stream gets a `: keep-alive` comment every 15 s.',
+            'Browser EventSource cannot send a bearer token: use fetch streaming, or `curl -N -H "Authorization: Bearer $TOKEN" .../track`.',
+          ].join('\n\n'),
+          parameters: [
+            { $ref: '#/components/parameters/OrderId' },
+            { in: 'header', name: 'Last-Event-ID', required: false, schema: { type: 'string', pattern: '^[0-9]+$' },
+              description: 'The last `id:` received; missed status changes are replayed first' },
+          ],
+          responses: {
+            200: {
+              description: 'An event stream that stays open until the order closes',
+              content: { 'text/event-stream': { schema: { type: 'string' }, example:
+                'id: 41\nevent: snapshot\ndata: {"id":"...","status":"PICKED_UP","eta_seconds":246,...}\n\n' +
+                'event: location\ndata: {"id":"...","status":"PICKED_UP","eta_seconds":106,"rider_location":{"lat":30.647,"lng":76.73,"online":true,"last_seen":"..."},...}\n\n' +
+                'id: 42\nevent: status\ndata: {"id":"...","status":"DELIVERED","eta_seconds":0,"rider_location":null,...}\n\n' } },
+            },
+            ...errors(401, 403, 404),
+          },
+        },
+      },
       '/api/orders/{id}/status': {
         post: {
           tags: ['Orders'],

@@ -3,6 +3,7 @@ import { loadConfig } from './config.js'
 import { createPool } from './db.js'
 import { createRedis } from './redis.js'
 import { createApp } from './app.js'
+import { createTracker } from './tracking.js'
 import { log, errorFields } from './log.js'
 
 let config
@@ -15,7 +16,8 @@ try {
 
 const pool = createPool(config)
 const redis = createRedis(config.redisUrl)
-const app = createApp({ config, pool, redis })
+const tracker = createTracker({ redis, config }) // one Pub/Sub subscriber for every stream
+const app = createApp({ config, pool, redis, tracker })
 
 const server = app.listen(config.port, '0.0.0.0', () => {
   log.info('api listening', { port: config.port, evalFixture: config.evalEnabled })
@@ -33,6 +35,7 @@ async function shutdown(signal) {
   closing = true
   log.info('api shutting down', { signal })
   setTimeout(() => process.exit(1), 10_000).unref()
+  await tracker.close() // end open tracking streams first: they would keep server.close() waiting
   await new Promise(resolve => {
     server.close(resolve)
     server.closeIdleConnections()

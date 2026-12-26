@@ -7,6 +7,7 @@ import { loadConfig } from '../src/config.js'
 import { migrate } from '../src/migrate.js'
 import { createRedis } from '../src/redis.js'
 import { createApp } from '../src/app.js'
+import { createTracker } from '../src/tracking.js'
 
 // Server logs are silent in tests (expected 401s and injected failures would look alarming).
 // Run `LOG_LEVEL=info npm test` to see them.
@@ -37,7 +38,8 @@ export async function startApp(env = {}) {
     ...env,
   })
   const redis = createRedis(config.redisUrl)
-  const app = createApp({ config, pool, redis })
+  const tracker = createTracker({ redis, config })
+  const app = createApp({ config, pool, redis, tracker })
   const server = app.listen(0, '127.0.0.1')
   await once(server, 'listening')
 
@@ -46,7 +48,9 @@ export async function startApp(env = {}) {
     config,
     pool,
     redis,
+    tracker,
     async close() {
+      await tracker.close()
       server.closeAllConnections()
       await new Promise(resolve => server.close(resolve))
       let cursor = '0'
@@ -154,5 +158,60 @@ export async function eventually(fn, { timeout = 5000, every = 50, what = 'condi
     if (value) return value
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`)
     await new Promise(resolve => setTimeout(resolve, every))
+  }
+}
+
+// ---------------------------------------------------------------- tracking stream
+
+// Opens an SSE stream. A non-SSE answer (an error) comes back as { status, body }. Otherwise
+// next() returns the next frame { id, kind, data }, or null once the server ends the stream.
+export async function sse(base, path, { token, headers = {} } = {}) {
+  const controller = new AbortController()
+  const res = await fetch(base + path, {
+    headers: { ...(token && { Authorization: 'Bearer ' + token }), ...headers },
+    signal: controller.signal,
+  })
+  if (!res.headers.get('content-type')?.includes('text/event-stream')) {
+    const text = await res.text()
+    return { status: res.status, headers: res.headers, body: text ? JSON.parse(text) : undefined }
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let rest = ''
+  let ended = false
+  function parse(block) {
+    const frame = { id: null, kind: null, data: null }
+    for (const line of block.split('\n')) {
+      if (line.startsWith('id: ')) frame.id = Number(line.slice(4))
+      else if (line.startsWith('event: ')) frame.kind = line.slice(7)
+      else if (line.startsWith('data: ')) frame.data = JSON.parse(line.slice(6))
+    }
+    return frame.data === null ? null : frame // comments and retry lines carry no data
+  }
+  return {
+    status: res.status,
+    headers: res.headers,
+    async next(timeout = 5000) {
+      const deadline = Date.now() + timeout
+      for (;;) {
+        const boundary = rest.indexOf('\n\n')
+        if (boundary !== -1) {
+          const frame = parse(rest.slice(0, boundary))
+          rest = rest.slice(boundary + 2)
+          if (frame) return frame
+          continue
+        }
+        if (ended) return null
+        let timer
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('no SSE frame in time')), Math.max(1, deadline - Date.now()))
+          }),
+        ]).finally(() => clearTimeout(timer))
+        if (chunk.done) ended = true
+        else rest += chunk.value
+      }
+    },
+    close: () => controller.abort(),
   }
 }

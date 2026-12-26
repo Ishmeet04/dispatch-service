@@ -6,7 +6,7 @@ import { authenticate, requireRole, requireSelfRider } from './auth.js'
 import { HttpError, parse } from './errors.js'
 import * as S from './schemas.js'
 import { placeOrder, loadOrder, transition } from './orders.js'
-import { present, readOrder } from './tracking.js'
+import { present, readOrder, openStream, lastEventId } from './tracking.js'
 import { recordPing } from './geo.js'
 import { inbox, accept } from './dispatch.js'
 
@@ -40,6 +40,14 @@ export function apiRouter(deps) {
   // The shared view (tracking.js): status, payment, the assigned rider's live point and ETA.
   router.get('/orders/:id', auth, async (req, res) => {
     res.json(await readOrder(deps, req.actor, idParam(req.params.id, 'Order')))
+  })
+
+  // Live tracking over Server-Sent Events (tracking.js). Ownership is checked BEFORE any SSE
+  // header is sent, so a stranger gets an ordinary JSON 403, never an open stream.
+  router.get('/orders/:id/track', auth, requireRole('customer', 'admin'), async (req, res) => {
+    const id = idParam(req.params.id, 'Order')
+    await loadOrder(deps.pool, req.actor, id)
+    openStream(deps, res, id, lastEventId(req.get('last-event-id')))
   })
 
   // Move an order through its lifecycle, e.g. {"status":"READY"}. transition() holds every
