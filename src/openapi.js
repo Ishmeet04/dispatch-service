@@ -106,7 +106,8 @@ const schemas = {
       eta_seconds: {
         type: 'integer', nullable: true, example: 106,
         description: 'Seconds until delivery: 180 s per km at 20 km/h plus 45 s per stop, plus kitchen and ' +
-          'dispatch allowances before a rider is assigned. 0 once delivered. null when unpaid, cancelled, ' +
+          'dispatch allowances before a rider is assigned. When the rider carries two orders, it follows ' +
+          'their planned route, so stops before yours count. 0 once delivered. null when unpaid, cancelled, ' +
           'or the assigned rider is silent.',
       },
       eta: { ...time, nullable: true, description: 'now + eta_seconds (UTC); the delivery time once delivered' },
@@ -196,6 +197,37 @@ const schemas = {
         description: 'Straight-line distance from the rider to the pickup when the offer was made' },
       surge: { type: 'boolean', example: false,
         description: 'True when the search radius was widened from 5 to 10 km because 10 or more orders were waiting' },
+    },
+  },
+  RouteStop: {
+    type: 'object',
+    required: ['seq', 'kind', 'order_id', 'lat', 'lng'],
+    properties: {
+      seq: { type: 'integer', example: 1 },
+      kind: { type: 'string', enum: ['pickup', 'drop'] },
+      order_id: uuid,
+      lat: { type: 'number', example: 30.647 },
+      lng: { type: 'number', example: 76.73 },
+      km_from_previous: { type: 'number', nullable: true, example: 0.84,
+        description: 'From the previous stop, or from the rider for the first one (null while the rider is silent)' },
+      eta_seconds: { type: 'integer', nullable: true, example: 196, description: 'Riding plus 45 s at every stop up to this one' },
+      eta: { ...time, nullable: true },
+    },
+  },
+  RiderRoute: {
+    type: 'object',
+    required: ['rider_id', 'orders', 'stops'],
+    properties: {
+      rider_id: uuid,
+      rider_location: { type: 'object', nullable: true, properties: {
+        lat: { type: 'number' }, lng: { type: 'number' }, last_seen: time } },
+      rider_online: { type: 'boolean', nullable: true, description: 'null when Redis could not be read' },
+      orders: { type: 'integer', description: 'Accepted orders still being carried', example: 2 },
+      total_km: { type: 'number', example: 3.42 },
+      eta_seconds: { type: 'integer', nullable: true, description: 'Until the last stop' },
+      stops: { type: 'array', items: ref('RouteStop'),
+        description: 'Shortest order of stops: every pickup before its drop-off. Exact search for up to ' +
+          '2 orders (6 legal sequences), nearest feasible stop for more.' },
     },
   },
   OfferList: {
@@ -414,6 +446,17 @@ export function buildSpec() {
             'within 5 km, or 10 km while 10 or more orders are waiting for a rider (surge).',
           parameters: [{ $ref: '#/components/parameters/RiderId' }],
           responses: { 200: { description: 'Open offers', content: json(ref('OfferList')) }, ...errors(401, 403) },
+        },
+      },
+      '/api/riders/{id}/route': {
+        get: {
+          tags: ['Riders'],
+          summary: 'The rider\'s planned route (batching)',
+          description: 'Only the rider in the token. Every stop of every accepted order still being ' +
+            'carried (READY: pickup then drop-off; PICKED_UP: drop-off), in the order with the shortest ' +
+            'ride. Customers never see this plan: their own ETA counts the stops before theirs.',
+          parameters: [{ $ref: '#/components/parameters/RiderId' }],
+          responses: { 200: { description: 'The plan', content: json(ref('RiderRoute')) }, ...errors(401, 403) },
         },
       },
       '/api/riders/{id}/offers/{offerId}/accept': {

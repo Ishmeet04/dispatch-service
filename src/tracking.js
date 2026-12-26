@@ -4,6 +4,7 @@
 import { loadOrder, orderView } from './orders.js'
 import { lastLocation } from './geo.js'
 import { etaSeconds } from './eta.js'
+import { planRoute, riderJobs, stopsUntil } from './route.js'
 import { log } from './log.js'
 
 export const CLOSED = new Set(['DELIVERED', 'CANCELLED'])
@@ -51,7 +52,15 @@ export async function present(deps, row) {
   } catch (err) {
     log.warn('rider location unavailable', { orderId: row.id, code: err.code ?? err.name })
   }
-  return view(row, live)
+  return view(row, live, live ? await routeTo(deps, row, live) : undefined)
+}
+
+// Batching (bonus): when the rider carries other orders too, this customer's ETA follows the
+// rider's planned route up to this drop-off. undefined means "this order alone".
+async function routeTo({ pool }, row, live) {
+  const { jobs } = await riderJobs(pool, row.rider_id)
+  if (jobs.length < 2) return undefined
+  return stopsUntil(planRoute({ lat: live.lat, lng: live.lng }, jobs), row.id) ?? undefined
 }
 
 // 404 when the order does not exist, 403 when it belongs to someone else, else the view.
@@ -66,7 +75,8 @@ export async function readOrder(deps, actor, orderId) {
 //             order changes without a status change (payment recorded, rider assigned)
 //   status    a lifecycle change from the events table, `id:` = its seq. The newest one
 //             carries the current view; replayed older ones say historical: true, no GPS
-//   location  the assigned rider moved, went silent or came back: the current view, no id
+//   location  the assigned rider moved, went silent or came back, or their route changed
+//             (another order on the same bike was picked up): the current view, no id
 // Notifications only say "something changed": every frame is built from a fresh read, so a
 // lost notification costs at most one 5-second refresh, never a wrong frame.
 
@@ -100,7 +110,8 @@ WHERE o.id = $1`
 const historical = (orderId, e) => ({
   id: orderId, status: e.status, happened_at: e.at, historical: true, rider_location: null, eta_seconds: null,
 })
-const gpsOf = v => JSON.stringify([v.rider_location, v.rider_online])
+// With a rider point, the ETA moves only when the point or the rider's route changes.
+const gpsOf = v => JSON.stringify([v.rider_location, v.rider_online, v.rider_location ? v.eta_seconds : null])
 
 // The per-stream reader. It keeps the cursor and the rider binding private to the stream.
 function streamReader(deps, orderId, since, wake) {

@@ -135,11 +135,12 @@ export async function ping(app, rider, point) {
 export const liveKey = (app, rider) => `${app.config.ns}:live:${rider.id}`
 
 // Place, pay, accept and mark READY, so the order has its match task. Returns the order ID.
-export async function readyOrder(app, w, { customer = w.customers[0], shop = w.restaurants[0] } = {}) {
+// `drop` sets the delivery point (default: the customer's own location).
+export async function readyOrder(app, w, { customer = w.customers[0], shop = w.restaurants[0], drop } = {}) {
   const call = http(app.base)
   const placed = await call('POST', '/api/orders', {
     token: customer.token, headers: { 'Idempotency-Key': randomUUID() },
-    body: { restaurant_id: shop.id, total: 250 },
+    body: { restaurant_id: shop.id, total: 250, ...(drop && { delivery_location: drop }) },
   })
   const id = placed.body.id
   if ((await pay(app, id, 250)).status !== 200) throw new Error('payment failed')

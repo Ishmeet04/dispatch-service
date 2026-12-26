@@ -7,7 +7,9 @@ import { HttpError, parse } from './errors.js'
 import * as S from './schemas.js'
 import { placeOrder, loadOrder, transition } from './orders.js'
 import { present, readOrder, openStream, lastEventId } from './tracking.js'
-import { recordPing } from './geo.js'
+import { recordPing, lastLocation } from './geo.js'
+import { riderJobs, routeView } from './route.js'
+import { log } from './log.js'
 import { inbox, accept } from './dispatch.js'
 import { ask, orderDelay, overdueOrders } from './support.js'
 import { rateLimit } from './limits.js'
@@ -75,6 +77,19 @@ export function apiRouter(deps) {
   // The rider's open invitations. The worker creates them; riders poll this inbox.
   router.get('/riders/:id/offers', auth, requireSelfRider, async (req, res) => {
     res.json({ offers: await inbox(deps, req.actor.id) })
+  })
+
+  // Batching (bonus): the rider's whole plan, every stop of every order they carry, in the
+  // order with the shortest ride. Only the rider sees it; customers get their own ETA.
+  router.get('/riders/:id/route', auth, requireSelfRider, async (req, res) => {
+    const { now, jobs } = await riderJobs(deps.pool, req.actor.id)
+    let live
+    try {
+      live = await lastLocation(deps, req.actor.id)
+    } catch (err) {
+      log.warn('rider location unavailable', { riderId: req.actor.id, code: err.code ?? err.name })
+    }
+    res.json(routeView(req.actor.id, live, now, jobs))
   })
 
   // Accept one invitation. No body. The database clock decides whether the tap is in time.
