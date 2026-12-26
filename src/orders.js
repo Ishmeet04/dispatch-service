@@ -227,7 +227,11 @@ export async function transition(deps, actor, orderId, target) {
       await c.query('UPDATE offers SET state = $2 WHERE id = $1',
         [live.id, target === 'DELIVERED' ? 'FINISHED' : 'CANCELLED'])
     }
-    const rider = target === 'PICKED_UP' || target === 'DELIVERED' ? current.rider_id : null
+    // The event names the rider involved: the carrier on PICKED_UP, and on DELIVERED or CANCELLED
+    // the rider whose slot was just freed (also an invited rider who had not answered yet), so the
+    // audit (scripts/audit.mjs) can replay every rider's load from history.
+    const rider = target === 'PICKED_UP' ? current.rider_id
+      : target === 'DELIVERED' || target === 'CANCELLED' ? live?.rider_id ?? null : null
     await c.query("INSERT INTO events (order_id, kind, status, rider_id) VALUES ($1, 'status', $2, $3)",
       [orderId, target, rider])
     // Read back through the same view query, inside the transaction, so the response shows

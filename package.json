@@ -13,6 +13,7 @@
     "doctor": "node --env-file-if-exists=.env scripts/doctor.mjs",
     "test": "node --env-file-if-exists=.env --test tests/*.test.js",
     "simulate": "node --env-file-if-exists=.env scripts/simulate.mjs",
+    "audit": "node --env-file-if-exists=.env scripts/audit.mjs",
     "deadlines": "node --env-file-if-exists=.env scripts/check.mjs 5 --deadlines",
     "dev": "node --env-file-if-exists=.env --watch src/server.js",
     "migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
