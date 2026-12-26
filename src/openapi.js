@@ -194,6 +194,82 @@ const schemas = {
     required: ['offers'],
     properties: { offers: { type: 'array', items: ref('Offer') } },
   },
+  SupportQuestion: {
+    type: 'object',
+    required: ['order_id', 'question'],
+    properties: {
+      order_id: { ...uuid, description: 'The order to answer about. An ID written inside the question is ignored.' },
+      question: { type: 'string', minLength: 1, maxLength: 500, example: 'Why is it late?' },
+    },
+  },
+  DelayEvidence: {
+    type: 'object',
+    description: 'The facts classify_delay used, all read from the database and the rider\'s live key.',
+    properties: {
+      status: { type: 'string', enum: STATUSES },
+      paid: { type: 'boolean' },
+      rider_assigned: { type: 'boolean' },
+      rider_online: { type: 'boolean', nullable: true },
+      expired_offers: { type: 'integer', description: 'Offers that ran out unanswered' },
+      seconds_since_update: { type: 'integer', description: 'Since the current status began' },
+      seconds_since_gps: { type: 'integer', nullable: true },
+      promised_at: time,
+      seconds_past_promise: { type: 'integer', description: '0 unless overdue' },
+      eta_seconds: { type: 'integer', nullable: true },
+    },
+  },
+  Delay: {
+    type: 'object',
+    properties: {
+      category: {
+        type: 'string',
+        enum: ['CLOSED', 'PAYMENT_PENDING', 'AWAITING_RESTAURANT', 'PREPARATION', 'OFFER_TIMEOUT',
+          'AWAITING_RIDER', 'STALE_LOCATION', 'AWAITING_PICKUP', 'IN_TRANSIT'],
+        description: 'The first matching rule, top to bottom: closed or unpaid; restaurant has not accepted; ' +
+          'kitchen; READY with no rider (OFFER_TIMEOUT if offers expired); rider GPS stale; rider heading to ' +
+          'pickup; on the way. IN_TRANSIT means no specific cause is confirmed.',
+      },
+      overdue: { type: 'boolean', description: 'Open and past promised_at' },
+    },
+  },
+  SupportAnswer: {
+    type: 'object',
+    required: ['status', 'answer', 'tool_calls'],
+    properties: {
+      order_id: uuid,
+      intent: { type: 'string', enum: ['where', 'why'] },
+      status: { type: 'string', enum: STATUSES, description: 'Copied from get_order, never generated' },
+      answer: { type: 'string', example: 'Your order is on the way and still within the estimate.' },
+      eta_seconds: { type: 'integer', nullable: true, example: 106 },
+      eta: { ...time, nullable: true },
+      tool_calls: { type: 'array', items: { type: 'string', enum: ['get_order', 'classify_delay'] }, example: ['get_order', 'classify_delay'] },
+      delay: { ...ref('Delay'), description: 'Only for a "why" question' },
+      evidence: { type: 'object', description: 'The tool results the answer was written from (DelayEvidence for "why")' },
+    },
+  },
+  OrderDelay: {
+    type: 'object',
+    properties: {
+      order_id: uuid,
+      status: { type: 'string', enum: STATUSES },
+      tool_calls: { type: 'array', items: { type: 'string' } },
+      delay: ref('Delay'),
+      evidence: ref('DelayEvidence'),
+    },
+  },
+  DelayReport: {
+    type: 'object',
+    properties: {
+      overdue_orders: { type: 'integer' },
+      by_category: { type: 'object', additionalProperties: { type: 'integer' }, example: { AWAITING_RIDER: 3, PREPARATION: 1 } },
+      orders: {
+        type: 'array',
+        items: { type: 'object', properties: {
+          order_id: uuid, status: { type: 'string', enum: STATUSES },
+          category: { type: 'string' }, evidence: ref('DelayEvidence') } },
+      },
+    },
+  },
   WebhookReceipt: {
     type: 'object',
     properties: {
@@ -454,6 +530,36 @@ export function buildSpec() {
             },
             ...errors(401, 403, 404),
           },
+        },
+      },
+      '/api/support/ask': {
+        post: {
+          tags: ['Support'],
+          summary: 'Ask "where is my order?" or "why is it late?"',
+          description: 'Owning customer or admin. A local Naive Bayes model picks the intent; read-only tools fetch ' +
+            'the facts (get_order for both, classify_delay for "why"); fixed templates write the answer. ' +
+            'The status always comes from get_order. Questions with no recognised word get 422.',
+          requestBody: { required: true, content: json(ref('SupportQuestion')) },
+          responses: {
+            200: { description: 'The grounded answer', content: json(ref('SupportAnswer')) },
+            ...errors(401, 403, 404, 422),
+          },
+        },
+      },
+      '/api/ops/orders/{id}/delay': {
+        get: {
+          tags: ['Ops'],
+          summary: 'Delay category and evidence for one order (admin)',
+          parameters: [{ $ref: '#/components/parameters/OrderId' }],
+          responses: { 200: { description: 'Classification', content: json(ref('OrderDelay')) }, ...errors(401, 403, 404) },
+        },
+      },
+      '/api/ops/delays': {
+        get: {
+          tags: ['Ops'],
+          summary: 'Open orders past their promised time, classified (admin)',
+          parameters: [{ in: 'query', name: 'limit', required: false, schema: { type: 'integer', minimum: 1, maximum: 200, default: 50 } }],
+          responses: { 200: { description: 'Oldest promise first, with a count per category', content: json(ref('DelayReport')) }, ...errors(401, 403, 422) },
         },
       },
       '/api/orders/{id}/status': {

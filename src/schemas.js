@@ -84,6 +84,16 @@ export const paymentSucceeded = z.object({
   data: z.object({ order_id: uuid, amount: money }), // amount in rupees, like the order total
 }).transform(e => ({ id: e.id, orderId: e.data.order_id, amountPaise: e.data.amount }))
 
+// POST /api/support/ask. The order ID is a separate, validated field: the assistant never
+// takes an ID from the question text.
+export const supportQuestion = z.object({
+  order_id: uuid,
+  question: z.string().trim().min(1).max(500),
+})
+
+// GET /api/ops/delays?limit=50
+export const opsLimit = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50) })
+
 // POST /api/eval/actors. Bounds are choices for this exercise.
 const count = z.number().int().min(0).max(500).default(0)
 export const fixture = z.object({

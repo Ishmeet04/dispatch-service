@@ -9,6 +9,7 @@ import { placeOrder, loadOrder, transition } from './orders.js'
 import { present, readOrder, openStream, lastEventId } from './tracking.js'
 import { recordPing } from './geo.js'
 import { inbox, accept } from './dispatch.js'
+import { ask, orderDelay, overdueOrders } from './support.js'
 
 // A malformed ID cannot name an existing resource: answer 404 instead of a database error.
 function idParam(value, what) {
@@ -78,6 +79,22 @@ export function apiRouter(deps) {
   router.post('/riders/:id/offers/:offerId/accept', auth, requireSelfRider, async (req, res) => {
     const offerId = idParam(req.params.offerId, 'Offer')
     res.json(await present(deps, await accept(deps, req.actor.id, offerId)))
+  })
+
+  // Support assistant (support.js): "where is my order?" / "why is it late?", answered only
+  // from tool results. The owning customer or an admin; the order ID comes from the body.
+  router.post('/support/ask', auth, requireRole('customer', 'admin'), async (req, res) => {
+    const { order_id: orderId, question } = parse(S.supportQuestion, req.body)
+    res.json(await ask(deps, req.actor, { orderId, question }))
+  })
+
+  // Ops: delay evidence for one order, and every open order past its promised time.
+  router.get('/ops/orders/:id/delay', auth, requireRole('admin'), async (req, res) => {
+    res.json(await orderDelay(deps, req.actor, idParam(req.params.id, 'Order')))
+  })
+  router.get('/ops/delays', auth, requireRole('admin'), async (req, res) => {
+    const { limit } = parse(S.opsLimit, req.query)
+    res.json(await overdueOrders(deps, limit))
   })
 
   return router
