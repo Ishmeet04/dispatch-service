@@ -10,6 +10,7 @@ import { present, readOrder, openStream, lastEventId } from './tracking.js'
 import { recordPing } from './geo.js'
 import { inbox, accept } from './dispatch.js'
 import { ask, orderDelay, overdueOrders } from './support.js'
+import { rateLimit } from './limits.js'
 
 // A malformed ID cannot name an existing resource: answer 404 instead of a database error.
 function idParam(value, what) {
@@ -21,6 +22,7 @@ function idParam(value, what) {
 export function apiRouter(deps) {
   const router = express.Router()
   const auth = authenticate(deps.config.jwtSecret)
+  const limit = group => rateLimit(deps, group) // token buckets (limits.js)
 
   // Place an order. The key makes a retried request return the original order.
   router.post('/orders', auth, requireRole('customer'), async (req, res) => {
@@ -45,7 +47,7 @@ export function apiRouter(deps) {
 
   // Live tracking over Server-Sent Events (tracking.js). Ownership is checked BEFORE any SSE
   // header is sent, so a stranger gets an ordinary JSON 403, never an open stream.
-  router.get('/orders/:id/track', auth, requireRole('customer', 'admin'), async (req, res) => {
+  router.get('/orders/:id/track', auth, requireRole('customer', 'admin'), limit('stream'), async (req, res) => {
     const id = idParam(req.params.id, 'Order')
     await loadOrder(deps.pool, req.actor, id)
     openStream(deps, res, id, lastEventId(req.get('last-event-id')))
@@ -61,7 +63,7 @@ export function apiRouter(deps) {
 
   // GPS ping, about every 5 s per rider. Redis only: no PostgreSQL row per ping, so 100 riders
   // (20 writes/s) or 1,000 riders (200 writes/s) never touch the order database.
-  router.post('/riders/:id/location', auth, requireSelfRider, async (req, res) => {
+  router.post('/riders/:id/location', auth, requireSelfRider, limit('ping'), async (req, res) => {
     const point = parse(S.point, req.body)
     const { at, onlineUntil } = await recordPing(deps, req.actor.id, point)
     res.json({
@@ -83,7 +85,7 @@ export function apiRouter(deps) {
 
   // Support assistant (support.js): "where is my order?" / "why is it late?", answered only
   // from tool results. The owning customer or an admin; the order ID comes from the body.
-  router.post('/support/ask', auth, requireRole('customer', 'admin'), async (req, res) => {
+  router.post('/support/ask', auth, requireRole('customer', 'admin'), limit('support'), async (req, res) => {
     const { order_id: orderId, question } = parse(S.supportQuestion, req.body)
     res.json(await ask(deps, req.actor, { orderId, question }))
   })

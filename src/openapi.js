@@ -11,6 +11,11 @@ const ERRORS = {
   404: problem('No such resource'),
   409: problem('Conflicts with the current state'),
   422: problem('Input failed validation (see error.details)'),
+  429: {
+    description: 'Rate limited: this actor (or source address) used up its token bucket. Retry after Retry-After seconds.',
+    headers: { 'Retry-After': { schema: { type: 'integer' }, description: 'Seconds until a token is available' } },
+    content: json(ref('Error')),
+  },
 }
 const errors = (...codes) => Object.fromEntries(codes.map(code => [code, ERRORS[code]]))
 
@@ -372,7 +377,7 @@ export function buildSpec() {
               },
             },
           },
-          responses: { 200: { description: 'Created actors and their bearer tokens', content: json(ref('ActorFixtureResult')) }, ...errors(400, 422) },
+          responses: { 200: { description: 'Created actors and their bearer tokens', content: json(ref('ActorFixtureResult')) }, ...errors(400, 422, 429) },
         },
       },
       '/api/riders/{id}/location': {
@@ -390,7 +395,7 @@ export function buildSpec() {
           },
           responses: {
             200: { description: 'Location stored', content: json(ref('LocationReceipt')) },
-            ...errors(401, 403, 422),
+            ...errors(401, 403, 422, 429),
             503: { description: 'Location store unavailable: retry (Retry-After: 1)', content: json(ref('Error')) },
           },
         },
@@ -528,7 +533,7 @@ export function buildSpec() {
                 'event: location\ndata: {"id":"...","status":"PICKED_UP","eta_seconds":106,"rider_location":{"lat":30.647,"lng":76.73,"online":true,"last_seen":"..."},...}\n\n' +
                 'id: 42\nevent: status\ndata: {"id":"...","status":"DELIVERED","eta_seconds":0,"rider_location":null,...}\n\n' } },
             },
-            ...errors(401, 403, 404),
+            ...errors(401, 403, 404, 429),
           },
         },
       },
@@ -542,7 +547,7 @@ export function buildSpec() {
           requestBody: { required: true, content: json(ref('SupportQuestion')) },
           responses: {
             200: { description: 'The grounded answer', content: json(ref('SupportAnswer')) },
-            ...errors(401, 403, 404, 422),
+            ...errors(401, 403, 404, 422, 429),
           },
         },
       },

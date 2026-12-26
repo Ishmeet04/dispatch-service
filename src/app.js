@@ -10,6 +10,7 @@ import { createActors } from './actors.js'
 import { health, readiness } from './health.js'
 import { paymentWebhook } from './payments.js'
 import { parse, errorHandler, routeNotFound } from './errors.js'
+import { rateLimit } from './limits.js'
 import * as S from './schemas.js'
 
 export function createApp(deps) {
@@ -43,9 +44,10 @@ export function createApp(deps) {
   //    forgets the header still works. Non-JSON bytes become 400 bad_json.
   app.use(express.json({ limit: '64kb', type: () => true }))
 
-  // 5. Evaluation fixture: the route does not exist unless ENABLE_EVAL === 'true'.
+  // 5. Evaluation fixture: the route does not exist unless ENABLE_EVAL === 'true'. It is public,
+  //    so it has its own rate limit per source address.
   if (config.evalEnabled) {
-    app.post('/api/eval/actors', async (req, res) => {
+    app.post('/api/eval/actors', rateLimit(deps, 'fixture'), async (req, res) => {
       res.json(await createActors(deps, parse(S.fixture, req.body)))
     })
   }

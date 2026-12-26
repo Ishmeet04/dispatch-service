@@ -23,6 +23,7 @@ const Env = z.object({
     .default('tomato'),
   TRUST_PROXY: z.coerce.number().int().min(0).max(5).default(0),
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(8),
+  RATE_LIMITS: z.enum(['on', 'off']).default('on'),
 })
 
 export function loadConfig(env = process.env) {
@@ -48,5 +49,6 @@ export function loadConfig(env = process.env) {
     ns: e.REDIS_PREFIX, // prefix for every Redis key and channel this deployment owns
     trustProxy: e.TRUST_PROXY, // proxy hops in front of the API (e.g. 1 on Render/Railway)
     workerConcurrency: e.WORKER_CONCURRENCY, // dispatch jobs one worker process runs at once
+    rateLimits: e.RATE_LIMITS === 'on', // token buckets on pings, support, new streams, fixture
   })
 }
