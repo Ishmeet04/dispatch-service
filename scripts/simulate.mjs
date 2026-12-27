@@ -6,7 +6,8 @@ const [orders=200, riders=100, spread=10] = process.argv.slice(2).map(Number)
 const port=Number(process.env.PORT ?? 8000)
 for(const [n,lo,hi] of [[orders,1,500],[riders,1,500],[spread,0,105],[port,1,65535]])
   assert(Number.isInteger(n) && n>=lo && n<=hi,'Usage: npm run simulate -- [orders 1..500] [riders 1..500] [arrival seconds 0..105]')
-const base='http://127.0.0.1:'+port
+// BASE_URL points the simulator at a deployment, e.g. BASE_URL=https://app.up.railway.app
+const base=(process.env.BASE_URL ?? 'http://127.0.0.1:'+port).replace(/\/+$/,'')
 const secret=process.env.WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test'
 const now=()=>performance.now()
 let done=false, pending=0

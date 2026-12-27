@@ -1,7 +1,8 @@
-# One image, two processes (README, "Deploy"):
-#   API       the default command below; the host routes HTTPS to $PORT (8000 if unset)
-#   worker    the same image with the command: node src/worker.js
-#   migrate   once per release, before the new API starts: node scripts/migrate.mjs
+# One image, two processes (README, "Deploy"). scripts/start.sh applies pending migrations,
+# then starts the process that TOMATO_PROCESS names:
+#   API       TOMATO_PROCESS unset or server; the host routes HTTPS to $PORT (8000 if unset)
+#   worker    TOMATO_PROCESS=worker (or run the command: node src/worker.js)
+#   both      TOMATO_PROCESS=all: API and worker as two processes in one container
 # Configuration comes from the host's environment (see .env.example). No .env file is copied.
 FROM node:24-slim
 WORKDIR /app
@@ -15,4 +16,4 @@ COPY migrations ./migrations
 COPY scripts ./scripts
 USER node
 EXPOSE 8000
-CMD ["node", "src/server.js"]
+CMD ["sh", "scripts/start.sh"]

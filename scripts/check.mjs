@@ -14,7 +14,8 @@ if (!Number.isInteger(stage) || stage < 1 || stage > 8 ||
   console.log('Usage: node scripts/check.mjs <1-8> [port, default 8000]')
   process.exit(2)
 }
-const base = 'http://127.0.0.1:' + port
+// BASE_URL points the checks at a deployment, e.g. BASE_URL=https://app.up.railway.app
+const base = (process.env.BASE_URL ?? 'http://127.0.0.1:' + port).replace(/\/+$/, '')
 const secret = process.env.WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test'
 const pages = [0,4,9,11,13,20,21,23,24]
 const labels = ['', 'Server and OpenAPI', 'Evaluation actors', 'Order ownership and retries',
