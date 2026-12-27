@@ -27,7 +27,9 @@ export function createApp(deps) {
     next()
   })
 
-  // 2. Public routes that need no body.
+  // 2. Public routes that need no body. The bare address (the live link people open in a
+  //    browser) goes to the API docs; the API itself lives under /api.
+  app.get('/', (req, res) => res.redirect(302, '/docs'))
   app.get('/health', health)
   app.get('/ready', readiness(deps))
   app.get('/openapi.json', (req, res) => res.json(spec))
