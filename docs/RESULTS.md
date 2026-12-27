@@ -87,6 +87,41 @@ What the audit checks ([scripts/audit.mjs](../scripts/audit.mjs)):
 The same audit over the whole local database (1,639 orders and 5,289 events since 21 Dec,
 including every test run) also passed.
 
+## Live deployment
+
+On 27 Dec 2026 against https://app-production-235619ab.up.railway.app (Railway, Amsterdam region; the API and the worker as two
+processes in one container, PostgreSQL and Redis as separate services; rate limits on). The
+clients ran on a laptop in India, so every request crossed the internet.
+
+| Check | Result |
+| --- | --- |
+| `/ready` | database ok, Redis ok, worker ok, 0 overdue tasks |
+| `BASE_URL=… npm run check -- 8` | checks 1–8 pass |
+| `BASE_URL=… node scripts/check.mjs 5 --deadlines` | late accept refused and the offer moved on; a closer but silent rider skipped after 62 s |
+| `BASE_URL=… npm run simulate -- 300 100 100` | 300 of 300 delivered in 111.8 s, peak 2 orders per rider, p95 READY → accepted 2.81 s |
+
+```json
+{
+  "orders": 300,
+  "riders": 100,
+  "spread": 100,
+  "gps": 2300,
+  "readyRequests": 300,
+  "accepted": 300,
+  "delivered": 300,
+  "peakObservedPerRider": 2,
+  "p95ReadyRequestToAcceptMs": 2810,
+  "elapsedSeconds": 111.8
+}
+```
+
+The simulator fails the run on any second rider for one order or any capacity breach, so this
+run had neither. The p95 is higher than on the laptop because each step (poll the inbox, tap
+accept) is a round trip from India to Amsterdam. The database audit was not run against the
+live database: it has no public address, so the audit has to run inside Railway's network
+(`railway ssh --service app -- node scripts/audit.mjs`, which needs an SSH key registered with
+Railway).
+
 ## Reproduce
 
 ```sh

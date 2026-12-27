@@ -9,7 +9,10 @@ an updating ETA.
 
 > **Status:** every mandatory requirement (M1 to M7), both good-to-haves and all three bonus
 > features are implemented and tested. Measured results are in [docs/RESULTS.md](docs/RESULTS.md),
-> the design in [ARCHITECTURE.md](ARCHITECTURE.md). Live link: added after deployment.
+> the design in [ARCHITECTURE.md](ARCHITECTURE.md).
+>
+> **Live:** https://app-production-235619ab.up.railway.app (opens the API docs). Deployed on Railway; workbook checks 1–8, the
+> real-clock deadlines and the 300-order simulator pass against it ([results](docs/RESULTS.md#live-deployment)).
 
 ## Feature status
 
@@ -56,13 +59,15 @@ npm run check -- 8              # workbook HTTP checks 1..8 against the running 
 npm run deadlines               # 62 s: a late tap is refused, the offer moves on, a silent rider is skipped
 npm run simulate                # 200 orders, 100 moving riders (see Measured results)
 npm run audit                   # proves from the database: no order had two riders, nobody over capacity
+BASE_URL=https://… npm run check -- 8   # the same checks against a deployment (also works for simulate)
 ```
 
 Stop the services with `docker compose stop` or `npm run services -- stop`. Data persists.
 
 ## Test logins
 
-There are no passwords. Every request carries a bearer JWT (HS256, 24 h).
+There are no passwords. Every request carries a bearer JWT (HS256, 24 h). On the live
+deployment, replace `http://127.0.0.1:8000` below with `https://app-production-235619ab.up.railway.app`.
 
 - **Customers, restaurants, riders:** call the evaluation fixture (enabled when `ENABLE_EVAL=true`):
 
@@ -73,7 +78,10 @@ There are no passwords. Every request carries a bearer JWT (HS256, 24 h).
 
   The response contains an `id` and a `token` for every actor.
 - **Admin:** admins are never created over HTTP. Run the trusted local command
-  `npm run admin-token -- 1h` to print a short-lived admin token.
+  `npm run admin-token -- 1h` to print a short-lived admin token. For the live deployment it
+  must run where the live `JWT_SECRET` is, inside the container:
+  `railway ssh --service app -- node scripts/admin-token.mjs 1h` (needs an SSH key registered
+  with Railway).
 - **Swagger UI:** open `/docs`, press **Authorize** and paste a token.
 - **Mock payment provider:** `npm run pay -- <order-id> <amount>` sends a webhook signed with
   `WEBHOOK_SECRET` and prints a `curl` that replays the same bytes (expect 409).
@@ -265,6 +273,10 @@ Details and the audit output: [docs/RESULTS.md](docs/RESULTS.md).
 The burst needs 300 rider slots and the fleet has 200, so the last orders wait for a delivery to
 finish; the surge radius was on for 298 of its 300 offers.
 
+**Against the live deployment** (Railway, Amsterdam; simulator running on a laptop in India):
+300 orders over 100 s with 100 riders, all 300 delivered in 112 s, zero double assignments,
+at most 2 orders per rider, p95 READY → accepted 2.8 s including the internet round trips.
+
 Simulated riders poll their inbox once a second, so about 1 s of each p95 is that interval.
 Back-to-back runs are slower: riders from the previous run count as online for up to 60 s after
 their last ping (the brief's rule), receive offers nobody answers, and each such offer waits out
@@ -289,9 +301,36 @@ and `TRUST_PROXY=1` behind the host's proxy (rate limits for the fixture key on 
 (BullMQ needs it) and should persist data (AOF). Keep the sum of `PG_POOL_MAX` over all processes
 below the database's connection limit.
 
-The `Dockerfile` builds one image for both processes: its default command starts the API; run
-the worker from the same image with the command `node src/worker.js`, and migrations with
-`node scripts/migrate.mjs`.
+The `Dockerfile` builds one image for both processes. Its command, `scripts/start.sh`, applies
+pending migrations (under an advisory lock, so concurrent starts are safe) and then starts the
+process named by `TOMATO_PROCESS`: `server` (default, the API), `worker`, or `all` (both, as two
+processes in one container, supervised by `src/all.js`: if either exits, the container exits
+and the host restarts it).
+
+### The live deployment (Railway)
+
+Railway's Free plan allows 3 services and one disk per project, so the live link runs as:
+
+| Service | What | Notes |
+| --- | --- | --- |
+| `app` | this repo's Dockerfile, `TOMATO_PROCESS=all` | public at https://app-production-235619ab.up.railway.app, port 8000 |
+| `Postgres` | Railway's PostgreSQL template | the project's one disk |
+| `redis` | `deploy/redis/Dockerfile` | password, `noeviction`, no persistence |
+
+Redis keeps nothing on disk by design: dispatch tasks live in PostgreSQL and the outbox relay
+re-queues any job Redis loses, presence keys expire anyway, and riders ping every 5 s. The
+services talk over Railway's private network (`REDIS_URL` ends in `?family=0` for ioredis).
+
+`app` variables: `TOMATO_PROCESS=all`, `PORT=8000`, `DATABASE_URL=${{Postgres.DATABASE_URL}}`,
+`REDIS_URL=redis://default:${{redis.REDIS_PASSWORD}}@${{redis.RAILWAY_PRIVATE_DOMAIN}}:6379?family=0`,
+`JWT_SECRET` (random, set from stdin, never printed), `WEBHOOK_SECRET=whsec_aiopen_r2_test`,
+`ENABLE_EVAL=true`, `TRUST_PROXY=1`. `redis` has `REDIS_PASSWORD` (random).
+
+```sh
+railway up --service app --ci                                   # redeploy the API + worker
+railway up deploy/redis --path-as-root --service redis --ci     # redeploy Redis
+railway logs --service app                                      # live logs
+```
 
 ## Project layout
 
@@ -342,10 +381,11 @@ by me, and verified by the tests and checks listed.
 | 2026-12-24 | Claude Code (Claude Opus 5.5) | Wrote the Day 2 modules (payment webhook, `transition()` state machine, Redis GPS store), the mock-payment script, their tests and these docs, following workbook pages 12–15 | `npm test` 57/57, workbook check 4 passes, check 5 reaches the offers step (Day 3) |
 | 2026-12-25 | Claude Code (Claude Opus 5.5) | Wrote the Day 3 modules (dispatch rules, outbox relay, BullMQ worker process with a heartbeat), the offers routes, the dispatch, worker and race tests, the Dockerfile and these docs, following workbook pages 15–21 and 27 | `npm test` 80/80; workbook checks 5 and 6 and `npm run deadlines` pass; simulator results above |
 | 2026-12-26 | Claude Code (Claude Opus 5.5) | Wrote the Day 4 modules (ETA and the shared order view, the SSE stream, the support assistant and ops routes, rate limits, surge radius, the route planner), the audit script, their tests, docs/RESULTS.md and these docs, following workbook pages 22–25 | `npm test` 113/113; workbook checks 1–8 and `npm run deadlines` pass; simulator runs and audit in docs/RESULTS.md |
+| 2026-12-27 | Claude Code (Claude Opus 5.5) | Deployed to Railway: the container start script, the API + worker supervisor for one container, the Redis image, `BASE_URL` for the check scripts, the `/` → `/docs` redirect, and these docs | `npm test` 114/114; workbook checks 1–8, `npm run deadlines` and the 300-order simulator pass against the live URL |
 
 ## What I'd do next
 
-- Deploy, then run the simulator and the audit against the live database.
+- Run the audit against the live database too (it needs access from inside Railway's network).
 - Wake waiting orders when a rider pings or delivers, instead of re-checking them every second.
 - Give batching a detour limit, so a second order can never make the first customer much later.
 - Replace straight-line ETAs with a routing service and learn kitchen times per restaurant.

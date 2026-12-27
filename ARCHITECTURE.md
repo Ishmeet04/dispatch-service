@@ -1,6 +1,7 @@
 # Architecture
 
-Tomato Live is one repository deployed as two Node.js processes that share PostgreSQL and Redis:
+Tomato Live is one repository deployed as two Node.js processes that share PostgreSQL and Redis
+(on Railway both run in one container; see the README's Deploy section):
 the **API** (HTTP, the SSE gateway and the support assistant) and the **worker** (outbox relay +
 BullMQ consumer). Section titles say which day of the build added each part.
 
@@ -589,6 +590,8 @@ is never throttled. `RATE_LIMITS=off` turns every limit off.
 | Surge widens the radius to 10 km at a backlog of 10 | Waiting orders reach riders further out during a rush; nearest-first is kept | Longer rides for those riders |
 | Batching plans the route but does not change who gets the offer | The brief asks for the nearest available rider; assignment rules stay one simple rule | No detour limit: a second order can make the first customer wait for an extra stop |
 | Rate limits fail open when Redis is down | The limiter must never be the reason deliveries stop | No limits during a Redis outage |
+| On Railway, the API and the worker share one container (`TOMATO_PROCESS=all`) | The Free plan allows 3 services; they stay two processes, supervised so that either one exiting restarts the container | They scale and restart together |
+| Redis on Railway keeps nothing on disk | The Free plan has one disk, and PostgreSQL needs it; the outbox relay re-queues lost jobs and riders re-ping every 5 s | A Redis restart drops queued jobs for a few seconds and the rate-limit buckets |
 | The fixture limit is generous (300 a minute per IP) | An evaluator's test suite creates actors for every case; `ENABLE_EVAL` is the real protection | Stops only a runaway script, not a determined one |
 
 ## Failure handling
